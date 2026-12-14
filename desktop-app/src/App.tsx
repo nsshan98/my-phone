@@ -1,0 +1,1366 @@
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { QRCodeSVG } from "qrcode.react";
+import {
+  BatteryCharging,
+  Bell,
+  Check,
+  Copy,
+  FolderOpen,
+  FolderSync,
+  Images,
+  Lock,
+  MonitorSmartphone,
+  Phone,
+  Play,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Settings,
+  ShieldCheck,
+  Smartphone,
+  Square,
+  Trash2,
+  Volume2,
+  Wifi,
+} from "lucide-react";
+import type {
+  AppSettings,
+  BatteryStatus,
+  CallEntry,
+  ContactEntry,
+  DeviceIdentity,
+  GalleryItem,
+  PairingPayload,
+  PcStatus,
+  PhoneNotification,
+  ReceivedFile,
+  SystemToolStatus,
+  TrustedDevice,
+  WsEnvelope,
+} from "./types";
+
+type TabId = "pair" | "sync" | "gallery" | "screen" | "settings";
+
+export default function App() {
+  const [tab, setTab] = useState<TabId>("pair");
+  const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
+  const [pairing, setPairing] = useState<PairingPayload | null>(null);
+  const [trusted, setTrusted] = useState<TrustedDevice[]>([]);
+  const [connectedIds, setConnectedIds] = useState<string[]>([]);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [tools, setTools] = useState<SystemToolStatus | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState<number>(0);
+  const [copiedFp, setCopiedFp] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [newBlockedPkg, setNewBlockedPkg] = useState("");
+  const [battery, setBattery] = useState<BatteryStatus | null>(null);
+  const [ringing, setRinging] = useState(false);
+  const [clipboardDraft, setClipboardDraft] = useState("");
+  const [lastPhoneClipboard, setLastPhoneClipboard] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<PhoneNotification[]>([]);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [receivedFiles, setReceivedFiles] = useState<ReceivedFile[]>([]);
+  const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
+  const [calls, setCalls] = useState<CallEntry[]>([]);
+  const [contacts, setContacts] = useState<ContactEntry[]>([]);
+  const [contactQuery, setContactQuery] = useState("");
+  const [adbPairTarget, setAdbPairTarget] = useState("");
+  const [adbPairCode, setAdbPairCode] = useState("");
+  const [adbConnectTarget, setAdbConnectTarget] = useState("");
+  const [adbDevices, setAdbDevices] = useState<string[]>([]);
+  const [screenRunning, setScreenRunning] = useState(false);
+  const [screenNotice, setScreenNotice] = useState<string | null>(null);
+  const [pcStatus, setPcStatus] = useState<PcStatus | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const generateQr = useCallback(async () => {
+    try {
+      const payload = await invoke<PairingPayload>("create_pairing_qr");
+      setPairing(payload);
+      setSecondsLeft(
+        Math.max(0, payload.expiresAt - Math.floor(Date.now() / 1000))
+      );
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [id, devices, cfg, toolStatus, files, adbList, running, status] =
+        await Promise.all([
+          invoke<DeviceIdentity>("get_identity"),
+          invoke<TrustedDevice[]>("get_trusted_devices"),
+          invoke<AppSettings>("get_settings"),
+          invoke<SystemToolStatus>("get_system_tools"),
+          invoke<ReceivedFile[]>("get_received_files"),
+          invoke<string[]>("adb_devices").catch(() => [] as string[]),
+          invoke<boolean>("is_screen_running").catch(() => false),
+          invoke<PcStatus>("get_pc_status").catch(() => null),
+        ]);
+      setIdentity(id);
+      setTrusted(devices);
+      setSettings(cfg);
+      setTools(toolStatus);
+      setReceivedFiles(files);
+      setAdbDevices(adbList);
+      setScreenRunning(running);
+      setPcStatus(status);
+      await generateQr();
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [generateQr]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    const unsubs: Array<() => void> = [];
+    listen<TrustedDevice>("device-paired", (e) => {
+      setTrusted((prev) => [
+        ...prev.filter((d) => d.deviceId !== e.payload.deviceId),
+        e.payload,
+      ]);
+      generateQr();
+    }).then((u) => unsubs.push(u));
+    listen<TrustedDevice>("device-connected", (e) => {
+      setConnectedIds((prev) =>
+        prev.includes(e.payload.deviceId) ? prev : [...prev, e.payload.deviceId]
+      );
+    }).then((u) => unsubs.push(u));
+    listen<string>("device-disconnected", (e) => {
+      setConnectedIds((prev) => prev.filter((id) => id !== e.payload));
+    }).then((u) => unsubs.push(u));
+    listen<string>("device-revoked", (e) => {
+      setTrusted((prev) => prev.filter((d) => d.deviceId !== e.payload));
+      setConnectedIds((prev) => prev.filter((id) => id !== e.payload));
+    }).then((u) => unsubs.push(u));
+    listen<ReceivedFile>("file-received", (e) => {
+      setReceivedFiles((prev) => [
+        e.payload,
+        ...prev.filter((f) => f.name !== e.payload.name),
+      ]);
+      setSyncNotice(`Received file: ${e.payload.name}`);
+      setTimeout(() => setSyncNotice(null), 2500);
+    }).then((u) => unsubs.push(u));
+    listen<WsEnvelope>("ws-message", (e) => {
+      const msg = e.payload;
+      if (msg.type === "system.battery") {
+        setBattery({
+          level: Number(msg.payload.level ?? 0),
+          charging: Boolean(msg.payload.charging),
+        });
+      } else if (msg.type === "clipboard.set") {
+        const text = String(msg.payload.text ?? "");
+        if (text) {
+          setLastPhoneClipboard(text);
+          navigator.clipboard.writeText(text).catch(() => {});
+          const autoClear = Number(msg.payload.autoClearSec ?? 0);
+          if (msg.payload.isSensitive && autoClear > 0) {
+            setTimeout(() => {
+              navigator.clipboard.readText().then((cur) => {
+                if (cur === text) {
+                  navigator.clipboard.writeText("").catch(() => {});
+                }
+              }).catch(() => {});
+            }, autoClear * 1000);
+          }
+        }
+      } else if (msg.type === "notification.posted") {
+        const n = msg.payload as unknown as PhoneNotification;
+        setNotifications((prev) => [
+          n,
+          ...prev.filter((item) => item.key !== n.key),
+        ].slice(0, 50));
+      } else if (msg.type === "notification.removed") {
+        const key = String(msg.payload.key ?? "");
+        setNotifications((prev) => prev.filter((item) => item.key !== key));
+      } else if (msg.type === "gallery.list") {
+        const items = (msg.payload.items ?? []) as GalleryItem[];
+        setGalleryItems(items);
+      } else if (msg.type === "calls.list") {
+        const items = (msg.payload.items ?? []) as CallEntry[];
+        setCalls(items);
+      } else if (msg.type === "contacts.list") {
+        const items = (msg.payload.items ?? []) as ContactEntry[];
+        setContacts(items);
+      }
+    }).then((u) => unsubs.push(u));
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [generateQr]);
+
+  useEffect(() => {
+    if (!pairing) return;
+    const timer = window.setInterval(() => {
+      const left = Math.max(
+        0,
+        pairing.expiresAt - Math.floor(Date.now() / 1000)
+      );
+      setSecondsLeft(left);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [pairing]);
+
+  const handleCopyFingerprint = async () => {
+    if (!identity) return;
+    await navigator.clipboard.writeText(identity.certFingerprint);
+    setCopiedFp(true);
+    setTimeout(() => setCopiedFp(false), 1800);
+  };
+
+  const handleResetIdentity = async () => {
+    const confirmed = window.confirm(
+      "Resetting identity will generate a new TLS certificate and unpair all currently trusted devices. Continue?"
+    );
+    if (!confirmed) return;
+    try {
+      const updated = await invoke<DeviceIdentity>("reset_identity");
+      setIdentity(updated);
+      setTrusted([]);
+      await generateQr();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleRevoke = async (deviceId: string) => {
+    try {
+      const updated = await invoke<TrustedDevice[]>("revoke_device", {
+        deviceId,
+      });
+      setTrusted(updated);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    setSettings(next);
+    setSavingSettings(true);
+    try {
+      await invoke("save_settings", { newSettings: next });
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 1400);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const addBlockedPackage = () => {
+    if (!settings) return;
+    const trimmed = newBlockedPkg.trim();
+    if (!trimmed || settings.sensitiveAppBlocklist.includes(trimmed)) return;
+    setNewBlockedPkg("");
+    handleSaveSettings({
+      ...settings,
+      sensitiveAppBlocklist: [...settings.sensitiveAppBlocklist, trimmed],
+    });
+  };
+
+  const removeBlockedPackage = (pkg: string) => {
+    if (!settings) return;
+    handleSaveSettings({
+      ...settings,
+      sensitiveAppBlocklist: settings.sensitiveAppBlocklist.filter(
+        (p) => p !== pkg
+      ),
+    });
+  };
+
+  const sendEvent = async (eventType: string, payload: Record<string, unknown>) => {
+    try {
+      await invoke("send_ws_event", { eventType, payload });
+      setSyncNotice(`Sent: ${eventType}`);
+      setTimeout(() => setSyncNotice(null), 1800);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleToggleRing = async () => {
+    const next = !ringing;
+    setRinging(next);
+    await sendEvent("system.ring", { action: next ? "start" : "stop" });
+  };
+
+  const handleSendClipboard = async () => {
+    const text = clipboardDraft.trim();
+    if (!text) return;
+    await sendEvent("clipboard.set", {
+      text,
+      source: "desktop",
+      isSensitive: false,
+      autoClearSec: 0,
+    });
+    setClipboardDraft("");
+  };
+
+  const handleReplyNotification = async (key: string) => {
+    const text = (replyDrafts[key] ?? "").trim();
+    if (!text) return;
+    await sendEvent("notification.reply", { key, text });
+    setReplyDrafts((prev) => ({ ...prev, [key]: "" }));
+  };
+
+  const handleOpenFolder = async () => {
+    try {
+      await invoke("open_download_folder");
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const refreshAdbDevices = async () => {
+    try {
+      const list = await invoke<string[]>("adb_devices");
+      const running = await invoke<boolean>("is_screen_running");
+      setAdbDevices(list);
+      setScreenRunning(running);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleAdbPair = async () => {
+    try {
+      const msg = await invoke<string>("adb_pair", {
+        target: adbPairTarget,
+        code: adbPairCode,
+      });
+      setScreenNotice(msg || "Paired successfully");
+      setAdbPairCode("");
+      await refreshAdbDevices();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleAdbConnect = async () => {
+    try {
+      const msg = await invoke<string>("adb_connect", {
+        target: adbConnectTarget,
+      });
+      setScreenNotice(msg || "Connected");
+      await refreshAdbDevices();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleLaunchScreen = async (serial?: string) => {
+    try {
+      const msg = await invoke<string>("launch_screen_control", {
+        serial: serial ?? null,
+      });
+      setScreenRunning(true);
+      setScreenNotice(msg);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleStopScreen = async () => {
+    try {
+      await invoke("stop_screen_control");
+      setScreenRunning(false);
+      setScreenNotice("Screen control stopped");
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleLockAndDisconnect = async () => {
+    try {
+      await invoke("lock_and_disconnect");
+      setScreenRunning(false);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const navItems: { id: TabId; label: string; icon: typeof QrCode }[] = [
+    { id: "pair", label: "Pair & Devices", icon: QrCode },
+    { id: "sync", label: "Sync & Files", icon: FolderSync },
+    { id: "gallery", label: "Gallery & Calls", icon: Images },
+    { id: "screen", label: "Screen Control", icon: MonitorSmartphone },
+    { id: "settings", label: "Settings", icon: Settings },
+  ];
+
+  return (
+    <div className="flex h-screen bg-slate-950 text-slate-100">
+      {/* Sidebar */}
+      <aside className="flex w-60 flex-col border-r border-slate-800 bg-slate-900/70 p-4">
+        <div className="mb-6 flex items-center gap-3 px-2">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+            <Smartphone className="h-5 w-5" />
+          </div>
+          <div>
+            <h1 className="text-base font-semibold tracking-tight">My-Phone</h1>
+            <p className="text-xs text-slate-400">Local mTLS Companion</p>
+          </div>
+        </div>
+
+        <nav className="flex-1 space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
+                  active
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "text-slate-400 hover:bg-slate-800/80 hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+          <div className="flex items-center gap-2 text-emerald-400">
+            <ShieldCheck className="h-4 w-4" />
+            <span className="font-medium">mTLS Ready</span>
+          </div>
+          <p className="mt-1 text-slate-400">
+            {trusted.length === 0
+              ? "No paired phone yet"
+              : `${trusted.length} trusted device${trusted.length > 1 ? "s" : ""}`}
+          </p>
+          {tools && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  tools.adbAvailable
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                adb {tools.adbAvailable ? "OK" : "Missing"}
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  tools.scrcpyAvailable
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                scrcpy {tools.scrcpyAvailable ? "OK" : "Missing"}
+              </span>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 overflow-y-auto p-6">
+        {error && (
+          <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+            {error}
+          </div>
+        )}
+
+        {tab === "pair" && (
+          <div className="mx-auto max-w-4xl space-y-6">
+            <header className="flex items-center justify-between">
+              <div>
+                <h2 className="text-xl font-semibold">Pair & Devices</h2>
+                <p className="text-sm text-slate-400">
+                  Scan this QR code from the My-Phone Android app to establish
+                  pinned Mutual TLS (mTLS).
+                </p>
+              </div>
+              <button
+                onClick={generateQr}
+                className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Refresh QR
+              </button>
+            </header>
+
+            <div className="grid gap-6 md:grid-cols-[auto_1fr]">
+              {/* QR Card */}
+              <div className="flex flex-col items-center rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+                <div className="rounded-xl bg-white p-3">
+                  {pairing && secondsLeft > 0 ? (
+                    <QRCodeSVG
+                      value={JSON.stringify(pairing)}
+                      size={200}
+                      level="M"
+                    />
+                  ) : (
+                    <div className="flex h-[200px] w-[200px] flex-col items-center justify-center gap-2 text-center text-slate-700">
+                      <QrCode className="h-10 w-10 text-slate-400" />
+                      <p className="text-xs font-medium">QR Expired</p>
+                      <button
+                        onClick={generateQr}
+                        className="rounded bg-slate-900 px-3 py-1 text-xs text-white"
+                      >
+                        Generate New
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-4 flex items-center gap-2 text-xs text-slate-400">
+                  <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>
+                    {pairing ? `${pairing.host}:${pairing.port}` : "Detecting..."}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs font-medium text-amber-300">
+                  {secondsLeft > 0
+                    ? `Expires in ${secondsLeft}s`
+                    : "Token expired — refresh to pair"}
+                </p>
+              </div>
+
+              {/* Identity Card */}
+              <div className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-200">
+                      This PC Identity
+                    </h3>
+                    <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+                      ECDSA P-256
+                    </span>
+                  </div>
+
+                  {identity ? (
+                    <div className="space-y-3 text-sm">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="rounded-lg bg-slate-950/60 p-3">
+                          <p className="text-xs text-slate-400">Device Name</p>
+                          <p className="mt-0.5 font-medium">
+                            {identity.deviceName}
+                          </p>
+                        </div>
+                        <div className="rounded-lg bg-slate-950/60 p-3">
+                          <p className="text-xs text-slate-400">Device ID</p>
+                          <p className="mt-0.5 font-mono text-emerald-300">
+                            {identity.deviceId}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg bg-slate-950/60 p-3">
+                        <div className="flex items-center justify-between">
+                          <p className="text-xs text-slate-400">
+                            SHA-256 Certificate Fingerprint (Pinned)
+                          </p>
+                          <button
+                            onClick={handleCopyFingerprint}
+                            className="flex items-center gap-1 text-xs text-emerald-400 hover:text-emerald-300"
+                          >
+                            {copiedFp ? (
+                              <>
+                                <Check className="h-3.5 w-3.5" /> Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" /> Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <p className="mt-1.5 break-all font-mono text-xs leading-relaxed text-slate-300">
+                          {identity.certFingerprint}
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-sm text-slate-400">
+                      Loading certificate identity...
+                    </p>
+                  )}
+                </div>
+
+                <div className="mt-4 flex items-center justify-between border-t border-slate-800 pt-4">
+                  <p className="text-xs text-slate-500">
+                    Stored in {identity?.configDir ?? "~/.config/my-phone"}
+                  </p>
+                  <button
+                    onClick={handleResetIdentity}
+                    className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset Identity
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Trusted Devices */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+              <h3 className="mb-3 text-sm font-semibold text-slate-200">
+                Trusted Paired Devices
+              </h3>
+              {trusted.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  No devices paired yet. Once your Android app completes QR
+                  pairing, it will appear here with its pinned certificate.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-800">
+                  {trusted.map((d) => (
+                    <div
+                      key={d.deviceId}
+                      className="flex items-center justify-between py-3"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-medium">{d.deviceName}</p>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              connectedIds.includes(d.deviceId)
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-slate-800 text-slate-400"
+                            }`}
+                          >
+                            {connectedIds.includes(d.deviceId)
+                              ? "Connected"
+                              : "Offline"}
+                          </span>
+                        </div>
+                        <p className="font-mono text-xs text-slate-400">
+                          {d.deviceId} • {d.certFingerprint.slice(0, 23)}...
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => handleRevoke(d.deviceId)}
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Unpair / Revoke
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === "sync" && (
+          <div className="mx-auto max-w-4xl space-y-6">
+            <header className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-semibold">Sync & Files</h2>
+                <p className="text-sm text-slate-400">
+                  Works even when your phone display is off — encrypted over mTLS.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {battery && (
+                  <span className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-emerald-300">
+                    <BatteryCharging className="h-3.5 w-3.5" />
+                    {battery.level}%{battery.charging ? " • Charging" : ""}
+                  </span>
+                )}
+                <button
+                  onClick={handleToggleRing}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    ringing
+                      ? "bg-rose-600 text-white hover:bg-rose-500"
+                      : "border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                  }`}
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  {ringing ? "Stop Ringing" : "Ring My Phone"}
+                </button>
+              </div>
+            </header>
+
+            {syncNotice && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                {syncNotice}
+              </div>
+            )}
+
+            {/* Clipboard Sync */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <h3 className="mb-3 text-sm font-semibold text-slate-200">
+                Universal Clipboard
+              </h3>
+              <div className="flex gap-2">
+                <input
+                  value={clipboardDraft}
+                  onChange={(e) => setClipboardDraft(e.target.value)}
+                  placeholder="Type or paste text to send to your phone clipboard..."
+                  className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+                <button
+                  onClick={handleSendClipboard}
+                  className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500"
+                >
+                  <Send className="h-4 w-4" />
+                  Send
+                </button>
+              </div>
+              {lastPhoneClipboard && (
+                <div className="mt-3 flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2 text-xs">
+                  <span className="truncate text-slate-300">
+                    Latest from phone: <span className="font-mono text-emerald-300">{lastPhoneClipboard}</span>
+                  </span>
+                  <button
+                    onClick={() => navigator.clipboard.writeText(lastPhoneClipboard)}
+                    className="ml-3 shrink-0 text-emerald-400 hover:text-emerald-300"
+                  >
+                    Copy
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* Notifications & OTP Feed */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-200">
+                <Bell className="h-4 w-4 text-emerald-400" />
+                Notifications & OTP
+              </h3>
+              {notifications.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  Waiting for notifications from your paired phone (blocked sensitive apps are excluded).
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {notifications.map((n) => (
+                    <div
+                      key={n.key}
+                      className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-xs font-medium text-emerald-400">
+                            {n.appName}
+                          </p>
+                          <p className="text-sm font-semibold text-slate-100">
+                            {n.title}
+                          </p>
+                          <p className="mt-0.5 text-xs text-slate-300">
+                            {n.text}
+                          </p>
+                        </div>
+                        {n.otp && (
+                          <button
+                            onClick={() => navigator.clipboard.writeText(n.otp!)}
+                            className="shrink-0 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-mono font-semibold text-emerald-300 hover:bg-emerald-500/30"
+                          >
+                            Copy OTP: {n.otp}
+                          </button>
+                        )}
+                      </div>
+                      {n.canReply && (
+                        <div className="mt-2.5 flex gap-2">
+                          <input
+                            value={replyDrafts[n.key] ?? ""}
+                            onChange={(e) =>
+                              setReplyDrafts((prev) => ({
+                                ...prev,
+                                [n.key]: e.target.value,
+                              }))
+                            }
+                            placeholder="Write quick reply..."
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs focus:border-emerald-500 focus:outline-none"
+                          />
+                          <button
+                            onClick={() => handleReplyNotification(n.key)}
+                            className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                          >
+                            Reply
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Received Files */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-200">
+                  Received Files
+                </h3>
+                <button
+                  onClick={handleOpenFolder}
+                  className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Open Folder
+                </button>
+              </div>
+              {receivedFiles.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  Files sent from your phone over mTLS will appear here.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-800">
+                  {receivedFiles.map((f) => (
+                    <div
+                      key={f.path}
+                      className="flex items-center justify-between py-2 text-sm"
+                    >
+                      <span className="truncate text-slate-200">{f.name}</span>
+                      <span className="ml-4 shrink-0 text-xs text-slate-400">
+                        {(f.sizeBytes / 1024).toFixed(1)} KB
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === "gallery" && (
+          <div className="mx-auto max-w-4xl space-y-6">
+            <header className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-semibold">Gallery & Call List</h2>
+                <p className="text-sm text-slate-400">
+                  Access phone photos, call history, and contacts even when your
+                  phone display is off.
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => sendEvent("gallery.request", {})}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Load Gallery
+                </button>
+                <button
+                  onClick={() => sendEvent("calls.request", {})}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Load Calls
+                </button>
+                <button
+                  onClick={() =>
+                    sendEvent("contacts.request", { q: contactQuery })
+                  }
+                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                >
+                  Load Contacts
+                </button>
+              </div>
+            </header>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <h3 className="mb-3 text-sm font-semibold text-slate-200">
+                Recent Gallery Items ({galleryItems.length})
+              </h3>
+              {galleryItems.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  Click "Load Gallery" while your phone is connected.
+                </p>
+              ) : (
+                <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+                  {galleryItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                    >
+                      <p className="truncate font-medium text-slate-100">
+                        {item.name}
+                      </p>
+                      <p className="mt-1 text-slate-400">
+                        {(item.sizeBytes / 1024).toFixed(0)} KB • {item.mimeType}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-200">
+                <Phone className="h-4 w-4 text-emerald-400" />
+                Recent Call History ({calls.length})
+              </h3>
+              {calls.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  Click "Load Calls" while your phone is connected.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-800">
+                  {calls.map((c, idx) => (
+                    <div
+                      key={`${c.number}-${c.date}-${idx}`}
+                      className="flex items-center justify-between py-2.5 text-sm"
+                    >
+                      <div>
+                        <p className="font-medium text-slate-100">
+                          {c.name || c.number}
+                        </p>
+                        <p className="text-xs text-slate-400">
+                          {c.type} • {c.durationSec}s • {c.number}
+                        </p>
+                      </div>
+                      <button
+                        onClick={() =>
+                          sendEvent("calls.dial", { number: c.number })
+                        }
+                        className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        Dial
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-200">
+                  Contacts ({contacts.length})
+                </h3>
+                <div className="flex gap-2">
+                  <input
+                    value={contactQuery}
+                    onChange={(e) => setContactQuery(e.target.value)}
+                    placeholder="Search contact..."
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs"
+                  />
+                  <button
+                    onClick={() =>
+                      sendEvent("contacts.request", { q: contactQuery })
+                    }
+                    className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-medium hover:bg-slate-700"
+                  >
+                    Search
+                  </button>
+                </div>
+              </div>
+              {contacts.length > 0 && (
+                <div className="divide-y divide-slate-800">
+                  {contacts.map((ct, idx) => (
+                    <div
+                      key={`${ct.number}-${idx}`}
+                      className="flex items-center justify-between py-2 text-sm"
+                    >
+                      <div>
+                        <p className="font-medium text-slate-100">{ct.name}</p>
+                        <p className="text-xs text-slate-400">{ct.number}</p>
+                      </div>
+                      <button
+                        onClick={() =>
+                          sendEvent("calls.dial", { number: ct.number })
+                        }
+                        className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        Call
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === "screen" && (
+          <div className="mx-auto max-w-4xl space-y-6">
+            <header className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-semibold">Hybrid Screen Control</h2>
+                <p className="text-sm text-slate-400">
+                  Pro Mode (Wireless ADB + scrcpy): 60 FPS, turn phone screen
+                  off, and audio forwarding.
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={handleLockAndDisconnect}
+                  className="flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  Lock PC & Stop
+                </button>
+                {screenRunning ? (
+                  <button
+                    onClick={handleStopScreen}
+                    className="flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Stop Screen
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => handleLaunchScreen(adbDevices[0])}
+                    className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Open Screen
+                  </button>
+                )}
+              </div>
+            </header>
+
+            {screenNotice && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                {screenNotice}
+              </div>
+            )}
+
+            <div className="grid gap-6 md:grid-cols-2">
+              <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+                <h3 className="text-sm font-semibold text-slate-200">
+                  1. Wireless ADB Pair (One-Time)
+                </h3>
+                <p className="text-xs text-slate-400">
+                  On Android Developer Options → Wireless Debugging → Pair with
+                  pairing code.
+                </p>
+                <input
+                  value={adbPairTarget}
+                  onChange={(e) => setAdbPairTarget(e.target.value)}
+                  placeholder="IP:Port (e.g. 192.168.0.105:37123)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+                <input
+                  value={adbPairCode}
+                  onChange={(e) => setAdbPairCode(e.target.value)}
+                  placeholder="6-digit pairing code"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono"
+                />
+                <button
+                  onClick={handleAdbPair}
+                  className="w-full rounded-lg bg-emerald-600 py-2 text-sm font-medium text-white hover:bg-emerald-500"
+                >
+                  Pair Wireless ADB
+                </button>
+              </section>
+
+              <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+                <h3 className="text-sm font-semibold text-slate-200">
+                  2. Connect & Launch
+                </h3>
+                <input
+                  value={adbConnectTarget}
+                  onChange={(e) => setAdbConnectTarget(e.target.value)}
+                  placeholder="IP:Port (e.g. 192.168.0.105:41234)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+                <div className="flex gap-2">
+                  <button
+                    onClick={handleAdbConnect}
+                    className="flex-1 rounded-lg bg-slate-800 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    Connect
+                  </button>
+                  <button
+                    onClick={refreshAdbDevices}
+                    className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                  >
+                    Refresh
+                  </button>
+                </div>
+
+                <div className="pt-2">
+                  <p className="mb-1.5 text-xs text-slate-400">
+                    Connected ADB Devices ({adbDevices.length})
+                  </p>
+                  {adbDevices.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      None connected yet. Standard No-ADB fallback remains
+                      available via Android app.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {adbDevices.map((serial) => (
+                        <div
+                          key={serial}
+                          className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2 text-xs"
+                        >
+                          <span className="font-mono text-emerald-300">
+                            {serial}
+                          </span>
+                          <button
+                            onClick={() => handleLaunchScreen(serial)}
+                            className="text-emerald-400 hover:text-emerald-300"
+                          >
+                            Launch
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            {pcStatus && (
+              <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+                <h3 className="mb-2 text-sm font-semibold text-slate-200">
+                  PC Live Status (Shared with Phone Remote)
+                </h3>
+                <div className="grid grid-cols-3 gap-3 text-xs">
+                  <div className="rounded-lg bg-slate-950/60 p-3">
+                    <p className="text-slate-400">RAM Used</p>
+                    <p className="mt-1 font-mono text-sm text-slate-100">
+                      {pcStatus.ramUsedMb} / {pcStatus.ramTotalMb} MB
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-slate-950/60 p-3">
+                    <p className="text-slate-400">Load Avg (1m)</p>
+                    <p className="mt-1 font-mono text-sm text-slate-100">
+                      {pcStatus.loadAvg1m}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-slate-950/60 p-3">
+                    <p className="text-slate-400">Uptime</p>
+                    <p className="mt-1 font-mono text-sm text-slate-100">
+                      {pcStatus.uptimeMins} mins
+                    </p>
+                  </div>
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+
+        {tab === "settings" && settings && (
+          <div className="mx-auto max-w-3xl space-y-6">
+            <header className="flex items-center justify-between">
+              <div>
+                <h2 className="text-xl font-semibold">Settings</h2>
+                <p className="text-sm text-slate-400">
+                  Saved automatically to ~/.config/my-phone/settings.json
+                </p>
+              </div>
+              <span className="text-xs text-emerald-400">
+                {savingSettings
+                  ? "Saving..."
+                  : savedNotice
+                  ? "Saved ✓"
+                  : ""}
+              </span>
+            </header>
+
+            <SettingsGroup title="Connection & Security">
+              <ToggleRow
+                label="Trusted Wi-Fi Only"
+                desc="Auto-connect only on approved home/office networks"
+                checked={settings.trustedWifiOnly}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, trustedWifiOnly: v })
+                }
+              />
+              <ToggleRow
+                label="Auto-Disconnect on PC Lock"
+                desc="Immediately stop screen mirror & sensitive sync when Ubuntu/Mint locks"
+                checked={settings.autoDisconnectOnPcLock}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, autoDisconnectOnPcLock: v })
+                }
+              />
+              <ToggleRow
+                label="Biometric Approval"
+                desc="Require fingerprint on phone for delete, shutdown, or remote screen start"
+                checked={settings.biometricApproval}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, biometricApproval: v })
+                }
+              />
+              <ToggleRow
+                label="Allow Phone to Control PC"
+                desc="Enable power control, media remote, touchpad, and PC file browser"
+                checked={settings.allowPhoneToControlPc}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, allowPhoneToControlPc: v })
+                }
+              />
+            </SettingsGroup>
+
+            <SettingsGroup title="Sensitive App Blocklist">
+              <p className="mb-3 text-xs text-slate-400">
+                Notifications, OTP extraction, and screen capture ignore these
+                Android packages.
+              </p>
+              <div className="mb-3 flex gap-2">
+                <input
+                  value={newBlockedPkg}
+                  onChange={(e) => setNewBlockedPkg(e.target.value)}
+                  placeholder="e.g. com.example.bankapp"
+                  className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+                <button
+                  onClick={addBlockedPackage}
+                  className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500"
+                >
+                  Add
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {settings.sensitiveAppBlocklist.map((pkg) => (
+                  <span
+                    key={pkg}
+                    className="flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800 px-3 py-1 font-mono text-xs text-slate-200"
+                  >
+                    {pkg}
+                    <button
+                      onClick={() => removeBlockedPackage(pkg)}
+                      className="text-slate-400 hover:text-rose-400"
+                      title="Remove"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </SettingsGroup>
+
+            <SettingsGroup title="Sync & Screen Mirroring">
+              <div className="flex items-center justify-between py-2">
+                <div>
+                  <p className="text-sm font-medium">Clipboard Sync Mode</p>
+                  <p className="text-xs text-slate-400">
+                    OTP auto-clear after {settings.otpAutoClearSec}s
+                  </p>
+                </div>
+                <select
+                  value={settings.clipboardMode}
+                  onChange={(e) =>
+                    handleSaveSettings({
+                      ...settings,
+                      clipboardMode: e.target
+                        .value as AppSettings["clipboardMode"],
+                    })
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
+                >
+                  <option value="two_way">Two-way</option>
+                  <option value="phone_to_pc">Phone → PC</option>
+                  <option value="pc_to_phone">PC → Phone</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between py-2">
+                <div>
+                  <p className="text-sm font-medium">Screen Control Mode</p>
+                  <p className="text-xs text-slate-400">
+                    Auto uses scrcpy when Wireless ADB is on
+                  </p>
+                </div>
+                <select
+                  value={settings.screenMode}
+                  onChange={(e) =>
+                    handleSaveSettings({
+                      ...settings,
+                      screenMode: e.target.value as AppSettings["screenMode"],
+                    })
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
+                >
+                  <option value="auto">Auto (Hybrid)</option>
+                  <option value="scrcpy">Fast (scrcpy)</option>
+                  <option value="standard">Standard (No-ADB)</option>
+                </select>
+              </div>
+
+              <ToggleRow
+                label="Turn Phone Screen Off (scrcpy)"
+                desc="Saves battery and keeps phone display black during PC control"
+                checked={settings.turnPhoneScreenOff}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, turnPhoneScreenOff: v })
+                }
+              />
+              <ToggleRow
+                label="Forward Phone Audio to PC"
+                desc="Play phone media & voice notes through your Linux speakers/headset"
+                checked={settings.audioForward}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, audioForward: v })
+                }
+              />
+              <ToggleRow
+                label="Do Not Disturb"
+                desc="Mute desktop popup notifications during meetings or focus time"
+                checked={settings.doNotDisturb}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, doNotDisturb: v })
+                }
+              />
+            </SettingsGroup>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function SettingsGroup({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+      <h3 className="text-sm font-semibold text-slate-200">{title}</h3>
+      <div className="divide-y divide-slate-800/80">{children}</div>
+    </section>
+  );
+}
+
+function ToggleRow({
+  label,
+  desc,
+  checked,
+  onChange,
+}: {
+  label: string;
+  desc: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-2.5">
+      <div>
+        <p className="text-sm font-medium text-slate-100">{label}</p>
+        <p className="text-xs text-slate-400">{desc}</p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        onClick={() => onChange(!checked)}
+        className={`relative h-6 w-11 shrink-0 rounded-full transition ${
+          checked ? "bg-emerald-500" : "bg-slate-700"
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition ${
+            checked ? "left-5.5" : "left-0.5"
+          }`}
+        />
+      </button>
+    </div>
+  );
+}

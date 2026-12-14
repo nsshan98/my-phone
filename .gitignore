@@ -1,0 +1,40 @@
+# Dependencies & Frontend build
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+*.local
+
+# Rust / Tauri build artifacts
+target/
+**/src-tauri/target/
+
+# Android / Gradle / Kotlin build artifacts
+.gradle/
+**/.gradle/
+.kotlin/
+**/.kotlin/
+**/build/
+local.properties
+**/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Secrets, keystores & generated local certs
+*.pem
+*.key
+*.jks
+*.keystore
+*.p12
+.env
+.env.*
+
+# IDE & OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
