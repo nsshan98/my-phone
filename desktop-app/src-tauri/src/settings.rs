@@ -10,6 +10,10 @@ pub struct AppSettings {
     pub trusted_wifi_only: bool,
     pub trusted_ssids: Vec<String>,
     pub auto_connect_on_startup: bool,
+    #[serde(default)]
+    pub auto_expire_inactive_devices: bool,
+    #[serde(default = "default_auto_expire_days")]
+    pub auto_expire_days: u32,
 
     // Security & Privacy
     pub sensitive_app_blocklist: Vec<String>,
@@ -36,6 +40,10 @@ pub struct AppSettings {
     pub do_not_disturb: bool,
 }
 
+fn default_auto_expire_days() -> u32 {
+    30
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let default_download = dirs::download_dir()
@@ -48,6 +56,8 @@ impl Default for AppSettings {
             trusted_wifi_only: true,
             trusted_ssids: Vec::new(),
             auto_connect_on_startup: true,
+            auto_expire_inactive_devices: false,
+            auto_expire_days: 30,
 
             sensitive_app_blocklist: vec![
                 "com.bKash.customerapp".to_string(),

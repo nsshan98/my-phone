@@ -36,6 +36,8 @@ export interface AppSettings {
   trustedWifiOnly: boolean;
   trustedSsids: string[];
   autoConnectOnStartup: boolean;
+  autoExpireInactiveDevices: boolean;
+  autoExpireDays: number;
 
   sensitiveAppBlocklist: string[];
   autoDisconnectOnPcLock: boolean;
@@ -94,6 +96,7 @@ export interface GalleryItem {
   mimeType: string;
   sizeBytes: number;
   dateAdded: number;
+  thumb?: string;
 }
 
 export interface CallEntry {

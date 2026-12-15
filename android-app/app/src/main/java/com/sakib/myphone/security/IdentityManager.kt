@@ -90,7 +90,12 @@ class IdentityManager(private val context: Context) {
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
             .setAlgorithmParameterSpec(java.security.spec.ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setDigests(
+                KeyProperties.DIGEST_NONE,
+                KeyProperties.DIGEST_SHA256,
+                KeyProperties.DIGEST_SHA384,
+                KeyProperties.DIGEST_SHA512
+            )
             .setCertificateSubject(X500Principal("CN=${Build.MODEL}, O=My-Phone Local mTLS"))
             .setCertificateSerialNumber(BigInteger.valueOf(System.currentTimeMillis()))
             .setCertificateNotBefore(Date(start.timeInMillis))

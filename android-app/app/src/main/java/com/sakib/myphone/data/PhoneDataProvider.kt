@@ -1,17 +1,25 @@
 package com.sakib.myphone.data
 
 import android.annotation.SuppressLint
+import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.util.Base64
+import android.util.Size
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 class PhoneDataProvider(private val context: Context) {
 
-    fun listRecentMedia(limit: Int = 60): JSONArray {
+    fun listRecentMedia(limit: Int = 30): JSONArray {
         val result = JSONArray()
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
@@ -33,13 +41,16 @@ class PhoneDataProvider(private val context: Context) {
 
                 var count = 0
                 while (cursor.moveToNext() && count < limit) {
+                    val id = cursor.getLong(idIdx)
+                    val thumb = getThumbnailDataUrl(id)
                     result.put(
                         JSONObject().apply {
-                            put("id", cursor.getLong(idIdx))
+                            put("id", id)
                             put("name", cursor.getString(nameIdx) ?: "image")
                             put("mimeType", cursor.getString(mimeIdx) ?: "image/*")
                             put("sizeBytes", cursor.getLong(sizeIdx))
                             put("dateAdded", cursor.getLong(dateIdx))
+                            if (thumb != null) put("thumb", thumb)
                         }
                     )
                     count++
@@ -47,6 +58,54 @@ class PhoneDataProvider(private val context: Context) {
             }
         }
         return result
+    }
+
+    fun getThumbnailDataUrl(id: Long): String? {
+        return runCatching {
+            val contentUri = ContentUris.withAppendedId(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                id
+            )
+            val bitmap: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                context.contentResolver.loadThumbnail(contentUri, Size(320, 320), null)
+            } else {
+                loadDownsampledBitmap(contentUri, 320)
+            }
+            bitmap?.let { encodeJpegDataUrl(it, 72) }
+        }.getOrNull()
+    }
+
+    fun getFullImageDataUrl(id: Long, maxDim: Int = 1600): String? {
+        return runCatching {
+            val contentUri = ContentUris.withAppendedId(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                id
+            )
+            val bitmap = loadDownsampledBitmap(contentUri, maxDim) ?: return null
+            encodeJpegDataUrl(bitmap, 85)
+        }.getOrNull()
+    }
+
+    private fun loadDownsampledBitmap(uri: Uri, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, opts)
+        }
+    }
+
+    private fun encodeJpegDataUrl(bitmap: Bitmap, quality: Int): String {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        return "data:image/jpeg;base64,$b64"
     }
 
     @SuppressLint("MissingPermission")
@@ -100,18 +159,19 @@ class PhoneDataProvider(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun listContacts(query: String = "", limit: Int = 100): JSONArray {
+    fun listContacts(query: String = "", limit: Int = 1000): JSONArray {
         val result = JSONArray()
+        val seen = HashSet<String>()
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER
         )
         val selection = if (query.isNotBlank()) {
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
+            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? OR ${ContactsContract.CommonDataKinds.Phone.NUMBER} LIKE ?"
         } else {
             null
         }
-        val selectionArgs = if (query.isNotBlank()) arrayOf("%$query%") else null
+        val selectionArgs = if (query.isNotBlank()) arrayOf("%$query%", "%$query%") else null
 
         runCatching {
             context.contentResolver.query(
@@ -125,14 +185,46 @@ class PhoneDataProvider(private val context: Context) {
                 val numIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 var count = 0
                 while (cursor.moveToNext() && count < limit) {
+                    val name = cursor.getString(nameIdx)?.trim().orEmpty()
+                    val number = cursor.getString(numIdx)?.trim().orEmpty()
+                    val key = "${name.lowercase()}|${number.replace(Regex("[\\s-]"), "")}"
+                    if (number.isBlank() || !seen.add(key)) continue
                     result.put(
                         JSONObject().apply {
-                            put("name", cursor.getString(nameIdx) ?: "")
-                            put("number", cursor.getString(numIdx) ?: "")
+                            put("name", name)
+                            put("number", number)
                         }
                     )
                     count++
                 }
+            }
+        }
+        return result
+    }
+
+    fun listInstalledApps(): JSONArray {
+        val result = JSONArray()
+        val seen = HashSet<String>()
+        runCatching {
+            val intent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = context.packageManager.queryIntentActivities(intent, 0)
+            val apps = resolved.mapNotNull { ri ->
+                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                if (!seen.add(pkg)) return@mapNotNull null
+                val label = ri.loadLabel(context.packageManager)?.toString()?.trim().orEmpty()
+                if (label.isEmpty()) pkg else label
+                (if (label.isEmpty()) pkg else label) to pkg
+            }.sortedBy { it.first.lowercase() }
+
+            for ((name, pkg) in apps) {
+                result.put(
+                    JSONObject().apply {
+                        put("name", name)
+                        put("pkg", pkg)
+                    }
+                )
             }
         }
         return result

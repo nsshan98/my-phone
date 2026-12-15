@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::HandshakeSignatureValid;
-use rustls::crypto::{aws_lc_rs::default_provider, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+#[allow(deprecated)]
+use rustls::crypto::ring::default_provider;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig, SignatureScheme};
@@ -107,6 +109,7 @@ fn build_tls_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>> 
             .context("Failed to parse server private key PEM")?
             .context("No private key found in key.pem")?;
 
+    #[allow(deprecated)]
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(MutualTlsClientVerifier::new(provider.clone()));
 
@@ -118,28 +121,32 @@ fn build_tls_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>> 
     Ok(Arc::new(config))
 }
 
-pub async fn start_mtls_server(app_handle: AppHandle, state: Arc<AppState>) -> Result<()> {
-    let (cert_pem, key_pem) = {
-        let id = state.identity.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
-        (id.cert_pem().to_string(), id.key_pem().to_string())
-    };
+pub fn build_tls_acceptor(cert_pem: &str, key_pem: &str) -> Result<TlsAcceptor> {
+    let tls_config = build_tls_config(cert_pem, key_pem)?;
+    Ok(TlsAcceptor::from(tls_config))
+}
 
-    let tls_config = build_tls_config(&cert_pem, &key_pem)?;
-    let acceptor = TlsAcceptor::from(tls_config);
+pub async fn start_mtls_server(app_handle: AppHandle, state: Arc<AppState>) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", DEFAULT_PORT)).await?;
 
     loop {
-        let (tcp, _addr) = match listener.accept().await {
+        let (tcp, addr) = match listener.accept().await {
             Ok(pair) => pair,
             Err(_) => continue,
         };
+        eprintln!("[my-phone mTLS] incoming TCP from {addr}");
 
-        let acceptor = acceptor.clone();
+        let acceptor = match state.tls_acceptor.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => continue,
+        };
         let state = state.clone();
         let app_handle = app_handle.clone();
 
         tokio::spawn(async move {
-            let _ = handle_connection(tcp, acceptor, state, app_handle).await;
+            if let Err(err) = handle_connection(tcp, acceptor, state, app_handle).await {
+                eprintln!("[my-phone mTLS] connection error from {addr}: {err:#}");
+            }
         });
     }
 }
@@ -161,22 +168,50 @@ async fn handle_connection(
         format_sha256(leaf.as_ref())
     };
 
-    // Read HTTP request header (pair endpoint or websocket upgrade)
-    let mut buf = vec![0u8; 8192];
-    let n = tls_stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
-    let first_line = req_text.lines().next().unwrap_or("");
+    // Read full HTTP request headers and Content-Length body (OkHttp may split headers & body across TLS records)
+    let mut raw_req = Vec::<u8>::with_capacity(8192);
+    let mut temp = [0u8; 4096];
+    let header_end = loop {
+        let n = tls_stream.read(&mut temp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        raw_req.extend_from_slice(&temp[..n]);
+        if let Some(pos) = raw_req.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw_req.len() > 64 * 1024 {
+            anyhow::bail!("HTTP headers too large");
+        }
+    };
 
+    let req_head = String::from_utf8_lossy(&raw_req[..header_end]).to_string();
+    let first_line = req_head.lines().next().unwrap_or("");
+    let content_length: usize = req_head
+        .lines()
+        .find_map(|l| {
+            let lower = l.to_ascii_lowercase();
+            if lower.starts_with("content-length:") {
+                l[15..].trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let body_start = header_end + 4;
     if first_line.starts_with("POST /api/v1/pair ") {
-        let body = req_text
-            .split("\r\n\r\n")
-            .nth(1)
-            .unwrap_or("")
+        while raw_req.len() < body_start + content_length {
+            let n = tls_stream.read(&mut temp).await?;
+            if n == 0 {
+                break;
+            }
+            raw_req.extend_from_slice(&temp[..n]);
+        }
+        let body = String::from_utf8_lossy(&raw_req[body_start..])
             .trim()
             .to_string();
+        eprintln!("[my-phone mTLS] /api/v1/pair from {peer_fp} ({} bytes)", body.len());
         let resp = handle_pair_request(&body, &peer_fp, &state, &app_handle);
         let status = if resp.ok { "200 OK" } else { "403 Forbidden" };
         let resp_json = serde_json::to_string(&resp)?;
@@ -185,6 +220,7 @@ async fn handle_connection(
             resp_json.len()
         );
         tls_stream.write_all(http.as_bytes()).await?;
+        tls_stream.flush().await?;
         tls_stream.shutdown().await?;
         return Ok(());
     }
@@ -200,24 +236,12 @@ async fn handle_connection(
         if trusted_device.is_none() {
             let http = "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nConnection: close\r\n\r\nUntrusted device ID";
             tls_stream.write_all(http.as_bytes()).await?;
+            tls_stream.flush().await?;
             tls_stream.shutdown().await?;
             return Ok(());
         }
 
-        let header_end = req_text.find("\r\n\r\n").unwrap_or(buf.len().min(n));
-        let headers = &req_text[..header_end];
-        let content_length: usize = headers
-            .lines()
-            .find_map(|l| {
-                let lower = l.to_ascii_lowercase();
-                if lower.starts_with("content-length:") {
-                    l[15..].trim().parse().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        let raw_name = headers
+        let raw_name = req_head
             .lines()
             .find_map(|l| {
                 let lower = l.to_ascii_lowercase();
@@ -235,19 +259,17 @@ async fn handle_connection(
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("upload-{}.bin", Utc::now().timestamp()));
 
-        let body_start = header_end + 4;
-        let mut file_bytes = if body_start < n {
-            buf[body_start..n].to_vec()
+        let mut file_bytes = if body_start < raw_req.len() {
+            raw_req[body_start..].to_vec()
         } else {
             Vec::new()
         };
         while file_bytes.len() < content_length {
-            let mut chunk = [0u8; 8192];
-            let read = tls_stream.read(&mut chunk).await?;
+            let read = tls_stream.read(&mut temp).await?;
             if read == 0 {
                 break;
             }
-            file_bytes.extend_from_slice(&chunk[..read]);
+            file_bytes.extend_from_slice(&temp[..read]);
         }
 
         let cfg = crate::settings::load_settings().unwrap_or_default();
@@ -271,13 +293,22 @@ async fn handle_connection(
             resp_json.len()
         );
         tls_stream.write_all(http.as_bytes()).await?;
+        tls_stream.flush().await?;
         tls_stream.shutdown().await?;
         return Ok(());
     }
 
     if first_line.starts_with("GET /ws/v1 ") {
+        let cfg = crate::settings::load_settings().unwrap_or_default();
         let trusted_device = {
             let guard = state.identity.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if cfg.auto_expire_inactive_devices {
+                if let Ok(expired_ids) = guard.prune_expired_devices(cfg.auto_expire_days) {
+                    for id in expired_ids {
+                        let _ = app_handle.emit("device-revoked", id);
+                    }
+                }
+            }
             guard
                 .trusted_devices()?
                 .into_iter()
@@ -287,12 +318,17 @@ async fn handle_connection(
         let Some(device) = trusted_device else {
             let http = "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nConnection: close\r\n\r\nUntrusted device ID";
             tls_stream.write_all(http.as_bytes()).await?;
+            tls_stream.flush().await?;
             tls_stream.shutdown().await?;
             return Ok(());
         };
 
+        if let Ok(guard) = state.identity.lock() {
+            let _ = guard.touch_last_seen(&device.device_id);
+        }
+
         // Reconstruct handshake for tungstenite by writing a minimal 101 Switching Protocols response
-        let ws_key = req_text
+        let ws_key = req_head
             .lines()
             .find_map(|line| {
                 let lower = line.to_ascii_lowercase();
@@ -317,8 +353,16 @@ async fn handle_connection(
         )
         .await;
 
+        if let Ok(mut list) = state.connected_devices.lock() {
+            if !list.contains(&device.device_id) {
+                list.push(device.device_id.clone());
+            }
+        }
         let _ = app_handle.emit("device-connected", &device);
         let _ = run_ws_loop(ws, &device, &state, &app_handle).await;
+        if let Ok(mut list) = state.connected_devices.lock() {
+            list.retain(|id| id != &device.device_id);
+        }
         let _ = app_handle.emit("device-disconnected", &device.device_id);
         return Ok(());
     }

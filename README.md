@@ -1,48 +1,85 @@
 # My-Phone
 
-Two-way local-first personal continuity suite connecting **Android** and **Linux (Ubuntu / Mint)** over Wi-Fi with **Mutual TLS (mTLS) + Certificate Pinning**.
+Two-way local-first personal continuity suite connecting **Android** with **Linux (Ubuntu / Mint)** and **Windows** over local Wi-Fi/LAN with **Mutual TLS (mTLS) + Certificate Pinning**.
 
-## Architecture
+- **100% Local-First** — no cloud, no account, no tracking.
+- **`protocol/`** — Shared discovery, pairing, mTLS, WebSocket, and HTTP API spec.
+- **`desktop-app/`** — Cross-platform desktop app built with **Tauri 2 (Rust + React 19 + TypeScript + Tailwind v4)**.
+- **`android-app/`** — Android app built with **Kotlin + Jetpack Compose (Material 3)**.
 
-- **No cloud, no central server** — direct peer-to-peer over local Wi-Fi.
-- **`protocol/`** — Shared discovery, pairing, mTLS, WebSocket, and HTTP API specification.
-- **`desktop-app/`** — Linux Desktop App built with **Tauri 2 (Rust + React/TypeScript + Tailwind CSS)**, packaged as `.deb` (primary) and `.AppImage` (optional).
-- **`android-app/`** — Android App built with **Kotlin + Jetpack Compose**, packaged as `.apk`.
+---
 
-## Development Tools Required (Ubuntu 26.04)
+## Automated Production Releases (`prod` Branch)
 
-Already installed on this machine:
-- `node` v22.13.0, `npm` 10.9.2
-- `adb` 1.0.41 (`/home/sakib/.local/bin/adb`)
-- `scrcpy` 5.0.1 (`/home/sakib/.local/bin/scrcpy`)
+Every push to the **`prod`** branch triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) and publishes a GitHub Release with:
+- **Linux:** `.deb` (Ubuntu / Mint) and `.AppImage`
+- **Windows:** `.exe` (NSIS) and `.msi`
+- **Android:** Signed Release `.apk` (R8 minified & shrunk)
 
-Missing (only needed for building, not end-user runtime):
+Only the **latest 3 releases** are kept automatically (older releases and tags are cleaned up).
 
+### Required GitHub Secrets (for Android Release Signing)
+
+Add these under **Repo → Settings → Secrets and variables → Actions**:
+- `KEYSTORE_BASE64` — `base64 -w 0 my-phone-release.jks`
+- `KEYSTORE_PASSWORD`
+- `KEY_ALIAS` — e.g. `myphone`
+- `KEY_PASSWORD`
+
+Generate a keystore once on your PC:
 ```bash
-# 1. Tauri 2 system libraries + OpenSSL + build essentials
-sudo apt update
-sudo apt install -y \
+keytool -genkeypair -v -keystore my-phone-release.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 -alias myphone
+```
+*(Back up this `.jks` file and password safely; never commit it to Git.)*
+
+---
+
+## Local Production Build Commands
+
+### Linux (Ubuntu / Mint)
+```bash
+# One-time dependencies
+sudo apt update && sudo apt install -y \
   build-essential curl wget file libssl-dev pkg-config \
-  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-  libxdo-dev
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
 
-# 2. Rust toolchain (rustc + cargo)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-
-# 3. JDK 17 (for Android Gradle builds)
-sudo apt install -y openjdk-17-jdk
+# Build .deb and .AppImage
+cd desktop-app
+npm ci
+npm run tauri build -- --bundles deb,appimage
+```
+Install `.deb`:
+```bash
+sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 ```
 
-For Android SDK, either install **Android Studio** or the **Android Command Line Tools** (`ANDROID_HOME=$HOME/Android/Sdk`).
+### Windows (PowerShell)
+```powershell
+cd desktop-app
+npm ci
+npm run tauri build -- --bundles nsis,msi
+```
 
-## Roadmap
+### Android (`.apk`)
+```bash
+# Release (signed)
+export KEYSTORE_PATH=/path/to/my-phone-release.jks
+export KEYSTORE_PASSWORD="your-store-password"
+export KEY_ALIAS="myphone"
+export KEY_PASSWORD="your-key-password"
+cd android-app
+gradle assembleRelease --no-daemon
 
-- [x] **Phase 0:** Environment check, folder structure & protocol spec
-- [x] **Phase 1:** Base apps, certificates, mDNS discovery, QR pairing, mTLS, Unpair/Revoke
-- [x] **Phase 2:** Daily sync (Clipboard, OTP auto-copy/clear, Notifications, SMS, File transfer, Battery alert, Ring My Phone)
-- [x] **Phase 3:** Gallery (`MediaStore`), Call List (`CallLog`) & Contacts (works with phone display OFF)
-- [x] **Phase 4:** Phone → PC remote control (Power, Media, Volume, Touchpad/Keyboard, PC Status)
-- [x] **Phase 5:** Security & full Settings (Trusted Wi-Fi, Sensitive App Blocklist, Auto-Disconnect on PC lock, Biometric approval)
-- [x] **Phase 6:** Hybrid Live Screen Control (`scrcpy` + `--turn-screen-off` + Audio, Wireless ADB pair/connect UI)
-- [x] **Phase 7:** Build config & `.deb`/`.AppImage` bundle targets ready (`npm run tauri build`)
+# Debug (for quick local testing)
+cd android-app
+gradle assembleDebug --no-daemon
+```
+
+---
+
+## Development (Desktop)
+```bash
+cd desktop-app
+npm run tauri dev
+```

@@ -17,12 +17,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, State, WindowEvent,
+};
 use tokio::sync::broadcast;
+use tokio_rustls::TlsAcceptor;
 
 pub struct AppState {
     pub identity: Mutex<IdentityManager>,
+    pub tls_acceptor: Mutex<TlsAcceptor>,
     pub active_pairing: Mutex<Option<PairingPayload>>,
+    pub connected_devices: Mutex<Vec<String>>,
     pub ws_tx: broadcast::Sender<String>,
     pub screen: ScreenController,
     pub _mdns: Option<MdnsAdvertiser>,
@@ -54,8 +61,15 @@ fn get_identity(state: State<Arc<AppState>>) -> Result<DeviceIdentity, String> {
 #[tauri::command]
 fn reset_identity(state: State<Arc<AppState>>) -> Result<DeviceIdentity, String> {
     let _ = state.screen.stop_scrcpy();
-    let mut guard = state.identity.lock().map_err(|e| e.to_string())?;
-    guard.reset_identity().map_err(|e| e.to_string())
+    let (info, cert_pem, key_pem) = {
+        let mut guard = state.identity.lock().map_err(|e| e.to_string())?;
+        let info = guard.reset_identity().map_err(|e| e.to_string())?;
+        (info, guard.cert_pem().to_string(), guard.key_pem().to_string())
+    };
+    let new_acceptor = server::build_tls_acceptor(&cert_pem, &key_pem).map_err(|e| e.to_string())?;
+    let mut tls_guard = state.tls_acceptor.lock().map_err(|e| e.to_string())?;
+    *tls_guard = new_acceptor;
+    Ok(info)
 }
 
 #[tauri::command]
@@ -74,6 +88,12 @@ fn create_pairing_qr(state: State<Arc<AppState>>) -> Result<PairingPayload, Stri
 fn get_trusted_devices(state: State<Arc<AppState>>) -> Result<Vec<TrustedDevice>, String> {
     let guard = state.identity.lock().map_err(|e| e.to_string())?;
     guard.trusted_devices().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_connected_devices(state: State<Arc<AppState>>) -> Result<Vec<String>, String> {
+    let guard = state.connected_devices.lock().map_err(|e| e.to_string())?;
+    Ok(guard.clone())
 }
 
 #[tauri::command]
@@ -144,10 +164,15 @@ fn open_download_folder() -> Result<(), String> {
     let cfg = settings::load_settings().map_err(|e| e.to_string())?;
     let dir = PathBuf::from(&cfg.download_folder);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Command::new("xdg-open")
-        .arg(&dir)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "windows")]
+    let cmd = Command::new("explorer").arg(&dir).spawn();
+    #[cfg(target_os = "macos")]
+    let cmd = Command::new("open").arg(&dir).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let cmd = Command::new("xdg-open").arg(&dir).spawn();
+
+    cmd.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -173,6 +198,11 @@ fn adb_connect(state: State<Arc<AppState>>, target: String) -> Result<String, St
 #[tauri::command]
 fn adb_devices(state: State<Arc<AppState>>) -> Result<Vec<String>, String> {
     state.screen.adb_devices()
+}
+
+#[tauri::command]
+fn adb_auto_connect(state: State<Arc<AppState>>) -> Result<Vec<String>, String> {
+    state.screen.adb_auto_connect()
 }
 
 #[tauri::command]
@@ -244,18 +274,24 @@ fn check_tool_version(bin: &str, args: &[&str]) -> Option<String> {
 pub fn run() {
     let identity_mgr =
         IdentityManager::load_or_create().expect("Failed to initialize device identity");
+    let initial_acceptor =
+        server::build_tls_acceptor(identity_mgr.cert_pem(), identity_mgr.key_pem())
+            .expect("Failed to initialize mTLS acceptor");
     let mdns = MdnsAdvertiser::start(&identity_mgr.info()).ok();
     let (ws_tx, _) = broadcast::channel::<String>(64);
 
     let app_state = Arc::new(AppState {
         identity: Mutex::new(identity_mgr),
+        tls_acceptor: Mutex::new(initial_acceptor),
         active_pairing: Mutex::new(None),
+        connected_devices: Mutex::new(Vec::new()),
         ws_tx,
         screen: ScreenController::new(),
         _mdns: mdns,
     });
 
     let server_state = app_state.clone();
+    let close_state = app_state.clone();
 
     tauri::Builder::default()
         .manage(app_state)
@@ -264,13 +300,78 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = server::start_mtls_server(handle, server_state).await;
             });
+
+            // Build System Tray icon & menu
+            let show_i = MenuItem::with_id(app, "show", "Open My Phone", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("My Phone — Local mTLS Companion")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        if let Some(state) = app.try_state::<Arc<AppState>>() {
+                            let _ = state.screen.stop_scrcpy();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            if window.is_visible().unwrap_or(false) {
+                                let _ = window.hide();
+                            } else {
+                                let _ = window.show();
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let keep_in_tray = settings::load_settings()
+                    .map(|s| s.minimize_to_tray)
+                    .unwrap_or(true);
+                if keep_in_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    let _ = close_state.screen.stop_scrcpy();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_identity,
             reset_identity,
             create_pairing_qr,
             get_trusted_devices,
+            get_connected_devices,
             revoke_device,
             send_ws_event,
             get_received_files,
@@ -279,6 +380,7 @@ pub fn run() {
             adb_pair,
             adb_connect,
             adb_devices,
+            adb_auto_connect,
             launch_screen_control,
             stop_screen_control,
             is_screen_running,

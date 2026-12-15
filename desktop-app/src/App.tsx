@@ -4,7 +4,6 @@ import { listen } from "@tauri-apps/api/event";
 import { QRCodeSVG } from "qrcode.react";
 import {
   BatteryCharging,
-  Bell,
   Check,
   Copy,
   FolderOpen,
@@ -35,14 +34,35 @@ import type {
   GalleryItem,
   PairingPayload,
   PcStatus,
-  PhoneNotification,
   ReceivedFile,
   SystemToolStatus,
   TrustedDevice,
   WsEnvelope,
 } from "./types";
 
-type TabId = "pair" | "sync" | "gallery" | "screen" | "settings";
+type TabId = "pair" | "sync" | "gallery" | "calls" | "screen" | "settings";
+
+const KNOWN_APPS: { name: string; pkg: string }[] = [
+  { name: "bKash", pkg: "com.bKash.customerapp" },
+  { name: "Nagad", pkg: "com.konasl.nagad" },
+  { name: "Rocket", pkg: "com.dbbl.mbs.apps.main" },
+  { name: "Upay", pkg: "bd.com.upay.customer" },
+  { name: "Citytouch", pkg: "com.thecitybank.citytouch" },
+  { name: "BRAC Bank Astha", pkg: "com.bracbank.astha" },
+  { name: "Google Authenticator", pkg: "com.google.android.apps.authenticator2" },
+  { name: "Microsoft Authenticator", pkg: "com.azure.authenticator" },
+  { name: "Authy", pkg: "com.authy.authy" },
+  { name: "Bitwarden", pkg: "com.x8bit.bitwarden" },
+  { name: "1Password", pkg: "com.onepassword.android" },
+  { name: "WhatsApp", pkg: "com.whatsapp" },
+  { name: "Messenger", pkg: "com.facebook.orca" },
+  { name: "Telegram", pkg: "org.telegram.messenger" },
+  { name: "Gmail", pkg: "com.google.android.gm" },
+  { name: "Google Pay / Wallet", pkg: "com.google.android.apps.walletnfcrel" },
+];
+
+const appLabel = (pkg: string) =>
+  KNOWN_APPS.find((a) => a.pkg === pkg)?.name ?? pkg;
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("pair");
@@ -57,14 +77,15 @@ export default function App() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [newBlockedPkg, setNewBlockedPkg] = useState("");
+  const [phoneApps, setPhoneApps] = useState<{ name: string; pkg: string }[]>([]);
   const [battery, setBattery] = useState<BatteryStatus | null>(null);
   const [ringing, setRinging] = useState(false);
   const [clipboardDraft, setClipboardDraft] = useState("");
   const [lastPhoneClipboard, setLastPhoneClipboard] = useState<string | null>(null);
-  const [notifications, setNotifications] = useState<PhoneNotification[]>([]);
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [receivedFiles, setReceivedFiles] = useState<ReceivedFile[]>([]);
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
+  const [previewItem, setPreviewItem] = useState<GalleryItem | null>(null);
+  const [previewFullUrl, setPreviewFullUrl] = useState<string | null>(null);
   const [calls, setCalls] = useState<CallEntry[]>([]);
   const [contacts, setContacts] = useState<ContactEntry[]>([]);
   const [contactQuery, setContactQuery] = useState("");
@@ -93,10 +114,11 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [id, devices, cfg, toolStatus, files, adbList, running, status] =
+      const [id, devices, connected, cfg, toolStatus, files, adbList, running, status] =
         await Promise.all([
           invoke<DeviceIdentity>("get_identity"),
           invoke<TrustedDevice[]>("get_trusted_devices"),
+          invoke<string[]>("get_connected_devices").catch(() => [] as string[]),
           invoke<AppSettings>("get_settings"),
           invoke<SystemToolStatus>("get_system_tools"),
           invoke<ReceivedFile[]>("get_received_files"),
@@ -106,6 +128,7 @@ export default function App() {
         ]);
       setIdentity(id);
       setTrusted(devices);
+      setConnectedIds(connected);
       setSettings(cfg);
       setTools(toolStatus);
       setReceivedFiles(files);
@@ -121,6 +144,13 @@ export default function App() {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (tab !== "screen") return;
+    invoke<string[]>("adb_auto_connect")
+      .then((list) => setAdbDevices(list))
+      .catch(() => {});
+  }, [tab]);
 
   useEffect(() => {
     const unsubs: Array<() => void> = [];
@@ -174,24 +204,21 @@ export default function App() {
             }, autoClear * 1000);
           }
         }
-      } else if (msg.type === "notification.posted") {
-        const n = msg.payload as unknown as PhoneNotification;
-        setNotifications((prev) => [
-          n,
-          ...prev.filter((item) => item.key !== n.key),
-        ].slice(0, 50));
-      } else if (msg.type === "notification.removed") {
-        const key = String(msg.payload.key ?? "");
-        setNotifications((prev) => prev.filter((item) => item.key !== key));
       } else if (msg.type === "gallery.list") {
         const items = (msg.payload.items ?? []) as GalleryItem[];
         setGalleryItems(items);
+      } else if (msg.type === "gallery.full.response") {
+        const url = String(msg.payload.dataUrl ?? "");
+        if (url) setPreviewFullUrl(url);
       } else if (msg.type === "calls.list") {
         const items = (msg.payload.items ?? []) as CallEntry[];
         setCalls(items);
       } else if (msg.type === "contacts.list") {
         const items = (msg.payload.items ?? []) as ContactEntry[];
         setContacts(items);
+      } else if (msg.type === "apps.list") {
+        const items = (msg.payload.items ?? []) as { name: string; pkg: string }[];
+        setPhoneApps(items);
       }
     }).then((u) => unsubs.push(u));
     return () => {
@@ -207,9 +234,12 @@ export default function App() {
         pairing.expiresAt - Math.floor(Date.now() / 1000)
       );
       setSecondsLeft(left);
+      if (left === 0 && tab === "pair") {
+        generateQr();
+      }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [pairing]);
+  }, [pairing, tab, generateQr]);
 
   const handleCopyFingerprint = async () => {
     if (!identity) return;
@@ -258,14 +288,23 @@ export default function App() {
     }
   };
 
-  const addBlockedPackage = () => {
+  const addBlockedPackage = (explicitPkg?: string) => {
     if (!settings) return;
-    const trimmed = newBlockedPkg.trim();
-    if (!trimmed || settings.sensitiveAppBlocklist.includes(trimmed)) return;
+    const raw = (explicitPkg ?? newBlockedPkg).trim();
+    if (!raw) return;
+    const catalog = [...phoneApps, ...KNOWN_APPS];
+    const match = catalog.find(
+      (a) => a.name.toLowerCase() === raw.toLowerCase()
+    );
+    const pkgToAdd = match ? match.pkg : raw;
+    if (settings.sensitiveAppBlocklist.includes(pkgToAdd)) {
+      setNewBlockedPkg("");
+      return;
+    }
     setNewBlockedPkg("");
     handleSaveSettings({
       ...settings,
-      sensitiveAppBlocklist: [...settings.sensitiveAppBlocklist, trimmed],
+      sensitiveAppBlocklist: [...settings.sensitiveAppBlocklist, pkgToAdd],
     });
   };
 
@@ -305,13 +344,6 @@ export default function App() {
       autoClearSec: 0,
     });
     setClipboardDraft("");
-  };
-
-  const handleReplyNotification = async (key: string) => {
-    const text = (replyDrafts[key] ?? "").trim();
-    if (!text) return;
-    await sendEvent("notification.reply", { key, text });
-    setReplyDrafts((prev) => ({ ...prev, [key]: "" }));
   };
 
   const handleOpenFolder = async () => {
@@ -394,7 +426,8 @@ export default function App() {
   const navItems: { id: TabId; label: string; icon: typeof QrCode }[] = [
     { id: "pair", label: "Pair & Devices", icon: QrCode },
     { id: "sync", label: "Sync & Files", icon: FolderSync },
-    { id: "gallery", label: "Gallery & Calls", icon: Images },
+    { id: "gallery", label: "Gallery", icon: Images },
+    { id: "calls", label: "Calls & Contacts", icon: Phone },
     { id: "screen", label: "Screen Control", icon: MonitorSmartphone },
     { id: "settings", label: "Settings", icon: Settings },
   ];
@@ -408,7 +441,7 @@ export default function App() {
             <Smartphone className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-base font-semibold tracking-tight">My-Phone</h1>
+            <h1 className="text-base font-semibold tracking-tight">My Phone</h1>
             <p className="text-xs text-slate-400">Local mTLS Companion</p>
           </div>
         </div>
@@ -420,7 +453,10 @@ export default function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id);
+                  setError(null);
+                }}
                 className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
                   active
                     ? "bg-emerald-500/15 text-emerald-300"
@@ -472,8 +508,15 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-6">
         {error && (
-          <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-            {error}
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+            <span>{error}</span>
+            <button
+              onClick={() => setError(null)}
+              className="shrink-0 text-rose-300 hover:text-white"
+              title="Dismiss"
+            >
+              ×
+            </button>
           </div>
         )}
 
@@ -503,11 +546,12 @@ export default function App() {
                   {pairing && secondsLeft > 0 ? (
                     <QRCodeSVG
                       value={JSON.stringify(pairing)}
-                      size={200}
-                      level="M"
+                      size={280}
+                      level="L"
+                      includeMargin={true}
                     />
                   ) : (
-                    <div className="flex h-[200px] w-[200px] flex-col items-center justify-center gap-2 text-center text-slate-700">
+                    <div className="flex h-[280px] w-[280px] flex-col items-center justify-center gap-2 text-center text-slate-700">
                       <QrCode className="h-10 w-10 text-slate-400" />
                       <p className="text-xs font-medium">QR Expired</p>
                       <button
@@ -731,71 +775,6 @@ export default function App() {
               )}
             </section>
 
-            {/* Notifications & OTP Feed */}
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-              <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-200">
-                <Bell className="h-4 w-4 text-emerald-400" />
-                Notifications & OTP
-              </h3>
-              {notifications.length === 0 ? (
-                <p className="text-sm text-slate-400">
-                  Waiting for notifications from your paired phone (blocked sensitive apps are excluded).
-                </p>
-              ) : (
-                <div className="space-y-3">
-                  {notifications.map((n) => (
-                    <div
-                      key={n.key}
-                      className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <p className="text-xs font-medium text-emerald-400">
-                            {n.appName}
-                          </p>
-                          <p className="text-sm font-semibold text-slate-100">
-                            {n.title}
-                          </p>
-                          <p className="mt-0.5 text-xs text-slate-300">
-                            {n.text}
-                          </p>
-                        </div>
-                        {n.otp && (
-                          <button
-                            onClick={() => navigator.clipboard.writeText(n.otp!)}
-                            className="shrink-0 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-mono font-semibold text-emerald-300 hover:bg-emerald-500/30"
-                          >
-                            Copy OTP: {n.otp}
-                          </button>
-                        )}
-                      </div>
-                      {n.canReply && (
-                        <div className="mt-2.5 flex gap-2">
-                          <input
-                            value={replyDrafts[n.key] ?? ""}
-                            onChange={(e) =>
-                              setReplyDrafts((prev) => ({
-                                ...prev,
-                                [n.key]: e.target.value,
-                              }))
-                            }
-                            placeholder="Write quick reply..."
-                            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs focus:border-emerald-500 focus:outline-none"
-                          />
-                          <button
-                            onClick={() => handleReplyNotification(n.key)}
-                            className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
-                          >
-                            Reply
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-
             {/* Received Files */}
             <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
               <div className="mb-3 flex items-center justify-between">
@@ -834,22 +813,82 @@ export default function App() {
         )}
 
         {tab === "gallery" && (
+          <div className="mx-auto max-w-5xl space-y-6">
+            <header className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-semibold">Gallery</h2>
+                <p className="text-sm text-slate-400">
+                  Browse & download phone photos even when your phone display is off.
+                </p>
+              </div>
+              <button
+                onClick={() => sendEvent("gallery.request", {})}
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {galleryItems.length > 0 ? "Refresh Gallery" : "Load Gallery"}
+              </button>
+            </header>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <h3 className="mb-4 text-sm font-semibold text-slate-200">
+                Recent Photos ({galleryItems.length})
+              </h3>
+              {galleryItems.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  Click "Load Gallery" while your phone is connected.
+                </p>
+              ) : (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+                  {galleryItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setPreviewItem(item);
+                        setPreviewFullUrl(null);
+                        sendEvent("gallery.full", { id: item.id });
+                      }}
+                      className="group overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70 text-left transition hover:border-emerald-500/60"
+                    >
+                      {item.thumb ? (
+                        <img
+                          src={item.thumb}
+                          alt={item.name}
+                          className="h-44 w-full object-cover transition duration-200 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="flex h-44 w-full items-center justify-center bg-slate-900 text-xs text-slate-500">
+                          No preview
+                        </div>
+                      )}
+                      <div className="p-2.5 text-xs">
+                        <p className="truncate font-medium text-slate-100">
+                          {item.name}
+                        </p>
+                        <p className="mt-0.5 text-slate-400">
+                          {(item.sizeBytes / 1024).toFixed(0)} KB •{" "}
+                          {item.mimeType}
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === "calls" && (
           <div className="mx-auto max-w-4xl space-y-6">
             <header className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-xl font-semibold">Gallery & Call List</h2>
+                <h2 className="text-xl font-semibold">Calls & Contacts</h2>
                 <p className="text-sm text-slate-400">
-                  Access phone photos, call history, and contacts even when your
-                  phone display is off.
+                  View call history, search contacts, and dial directly from your PC.
                 </p>
               </div>
               <div className="flex gap-2">
-                <button
-                  onClick={() => sendEvent("gallery.request", {})}
-                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
-                >
-                  Load Gallery
-                </button>
                 <button
                   onClick={() => sendEvent("calls.request", {})}
                   className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
@@ -857,42 +896,13 @@ export default function App() {
                   Load Calls
                 </button>
                 <button
-                  onClick={() =>
-                    sendEvent("contacts.request", { q: contactQuery })
-                  }
+                  onClick={() => sendEvent("contacts.request", {})}
                   className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
                 >
                   Load Contacts
                 </button>
               </div>
             </header>
-
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-              <h3 className="mb-3 text-sm font-semibold text-slate-200">
-                Recent Gallery Items ({galleryItems.length})
-              </h3>
-              {galleryItems.length === 0 ? (
-                <p className="text-sm text-slate-400">
-                  Click "Load Gallery" while your phone is connected.
-                </p>
-              ) : (
-                <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-                  {galleryItems.map((item) => (
-                    <div
-                      key={item.id}
-                      className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
-                    >
-                      <p className="truncate font-medium text-slate-100">
-                        {item.name}
-                      </p>
-                      <p className="mt-1 text-slate-400">
-                        {(item.sizeBytes / 1024).toFixed(0)} KB • {item.mimeType}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
 
             <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
               <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-200">
@@ -904,7 +914,7 @@ export default function App() {
                   Click "Load Calls" while your phone is connected.
                 </p>
               ) : (
-                <div className="divide-y divide-slate-800">
+                <div className="max-h-80 divide-y divide-slate-800 overflow-y-auto pr-2">
                   {calls.map((c, idx) => (
                     <div
                       key={`${c.number}-${c.date}-${idx}`}
@@ -933,50 +943,77 @@ export default function App() {
             </section>
 
             <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-200">
-                  Contacts ({contacts.length})
-                </h3>
-                <div className="flex gap-2">
-                  <input
-                    value={contactQuery}
-                    onChange={(e) => setContactQuery(e.target.value)}
-                    placeholder="Search contact..."
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs"
-                  />
-                  <button
-                    onClick={() =>
-                      sendEvent("contacts.request", { q: contactQuery })
-                    }
-                    className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-medium hover:bg-slate-700"
-                  >
-                    Search
-                  </button>
-                </div>
-              </div>
-              {contacts.length > 0 && (
-                <div className="divide-y divide-slate-800">
-                  {contacts.map((ct, idx) => (
-                    <div
-                      key={`${ct.number}-${idx}`}
-                      className="flex items-center justify-between py-2 text-sm"
-                    >
-                      <div>
-                        <p className="font-medium text-slate-100">{ct.name}</p>
-                        <p className="text-xs text-slate-400">{ct.number}</p>
+              {(() => {
+                const q = contactQuery.trim().toLowerCase();
+                const filteredContacts = q
+                  ? contacts.filter(
+                      (ct) =>
+                        ct.name.toLowerCase().includes(q) ||
+                        ct.number.replace(/[\s-]/g, "").includes(q.replace(/[\s-]/g, ""))
+                    )
+                  : contacts;
+                return (
+                  <>
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-slate-200">
+                        Contacts ({filteredContacts.length}
+                        {q ? ` / ${contacts.length}` : ""})
+                      </h3>
+                      <div className="flex gap-2">
+                        <input
+                          value={contactQuery}
+                          onChange={(e) => setContactQuery(e.target.value)}
+                          placeholder="Search name or number..."
+                          className="w-56 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                        />
+                        {contactQuery && (
+                          <button
+                            onClick={() => setContactQuery("")}
+                            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+                          >
+                            Clear
+                          </button>
+                        )}
                       </div>
-                      <button
-                        onClick={() =>
-                          sendEvent("calls.dial", { number: ct.number })
-                        }
-                        className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-                      >
-                        Call
-                      </button>
                     </div>
-                  ))}
-                </div>
-              )}
+                    {contacts.length === 0 ? (
+                      <p className="text-sm text-slate-400">
+                        Click "Load Contacts" while your phone is connected.
+                      </p>
+                    ) : filteredContacts.length === 0 ? (
+                      <p className="text-sm text-slate-400">
+                        No matching contacts for "{contactQuery}".
+                      </p>
+                    ) : (
+                      <div className="max-h-96 divide-y divide-slate-800 overflow-y-auto pr-2">
+                        {filteredContacts.map((ct, idx) => (
+                          <div
+                            key={`${ct.number}-${idx}`}
+                            className="flex items-center justify-between py-2 text-sm"
+                          >
+                            <div>
+                              <p className="font-medium text-slate-100">
+                                {ct.name}
+                              </p>
+                              <p className="text-xs text-slate-400">
+                                {ct.number}
+                              </p>
+                            </div>
+                            <button
+                              onClick={() =>
+                                sendEvent("calls.dial", { number: ct.number })
+                              }
+                              className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                            >
+                              Call
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </section>
           </div>
         )}
@@ -1193,43 +1230,153 @@ export default function App() {
                   handleSaveSettings({ ...settings, allowPhoneToControlPc: v })
                 }
               />
+              <div className="py-2.5">
+                <ToggleRow
+                  label="Auto-Expire Inactive Devices"
+                  desc="Automatically unpair devices that haven't connected for the selected period"
+                  checked={settings.autoExpireInactiveDevices}
+                  onChange={(v) =>
+                    handleSaveSettings({
+                      ...settings,
+                      autoExpireInactiveDevices: v,
+                    })
+                  }
+                />
+                {settings.autoExpireInactiveDevices && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl bg-slate-950/60 p-3">
+                    {[7, 14, 30, 60, 90].map((days) => {
+                      const active = settings.autoExpireDays === days;
+                      return (
+                        <button
+                          key={days}
+                          type="button"
+                          onClick={() =>
+                            handleSaveSettings({
+                              ...settings,
+                              autoExpireDays: days,
+                            })
+                          }
+                          className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                            active
+                              ? "bg-emerald-600 text-white"
+                              : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                          }`}
+                        >
+                          {days} days
+                        </button>
+                      );
+                    })}
+                    <div className="ml-auto flex items-center gap-1.5">
+                      <span className="text-xs text-slate-400">Custom:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={settings.autoExpireDays}
+                        onChange={(e) => {
+                          const val = Math.max(
+                            1,
+                            Math.min(365, Number(e.target.value) || 1)
+                          );
+                          handleSaveSettings({
+                            ...settings,
+                            autoExpireDays: val,
+                          });
+                        }}
+                        className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                      />
+                      <span className="text-xs text-slate-400">days</span>
+                    </div>
+                  </div>
+                )}
+              </div>
             </SettingsGroup>
 
             <SettingsGroup title="Sensitive App Blocklist">
-              <p className="mb-3 text-xs text-slate-400">
-                Notifications, OTP extraction, and screen capture ignore these
-                Android packages.
-              </p>
-              <div className="mb-3 flex gap-2">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-400">
+                  Type an app name to search{" "}
+                  {phoneApps.length > 0
+                    ? `${phoneApps.length} installed phone apps`
+                    : "known apps (or load all from your phone)"}.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => sendEvent("apps.request", {})}
+                  className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  {phoneApps.length > 0 ? "Refresh Phone Apps" : "Load Phone Apps"}
+                </button>
+              </div>
+              <div className="mb-2 flex gap-2">
                 <input
                   value={newBlockedPkg}
                   onChange={(e) => setNewBlockedPkg(e.target.value)}
-                  placeholder="e.g. com.example.bankapp"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addBlockedPackage();
+                  }}
+                  placeholder="Search app name (e.g. Rocket, WhatsApp)..."
                   className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
                 />
                 <button
-                  onClick={addBlockedPackage}
+                  onClick={() => addBlockedPackage()}
                   className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500"
                 >
                   Add
                 </button>
               </div>
+              {(() => {
+                const q = newBlockedPkg.trim().toLowerCase();
+                const merged = [...phoneApps, ...KNOWN_APPS].filter(
+                  (item, idx, arr) =>
+                    arr.findIndex((x) => x.pkg === item.pkg) === idx
+                );
+                const suggestions = merged
+                  .filter(
+                    (a) =>
+                      !settings.sensitiveAppBlocklist.includes(a.pkg) &&
+                      (!q ||
+                        a.name.toLowerCase().includes(q) ||
+                        a.pkg.toLowerCase().includes(q))
+                  )
+                  .slice(0, q ? 12 : 6);
+                if (suggestions.length === 0) return null;
+                return (
+                  <div className="mb-3 flex flex-wrap gap-1.5">
+                    {suggestions.map((s) => (
+                      <button
+                        key={s.pkg}
+                        type="button"
+                        onClick={() => addBlockedPackage(s.pkg)}
+                        className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        + {s.name}
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
               <div className="flex flex-wrap gap-2">
-                {settings.sensitiveAppBlocklist.map((pkg) => (
-                  <span
-                    key={pkg}
-                    className="flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800 px-3 py-1 font-mono text-xs text-slate-200"
-                  >
-                    {pkg}
-                    <button
-                      onClick={() => removeBlockedPackage(pkg)}
-                      className="text-slate-400 hover:text-rose-400"
-                      title="Remove"
+                {settings.sensitiveAppBlocklist.map((pkg) => {
+                  const display =
+                    phoneApps.find((a) => a.pkg === pkg)?.name ?? appLabel(pkg);
+                  return (
+                    <span
+                      key={pkg}
+                      title={pkg}
+                      className="flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200"
                     >
-                      ×
-                    </button>
-                  </span>
-                ))}
+                      {display}
+                      <button
+                        onClick={() => removeBlockedPackage(pkg)}
+                        className="text-slate-400 hover:text-rose-400"
+                        title="Remove"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
             </SettingsGroup>
 
@@ -1299,6 +1446,14 @@ export default function App() {
                 }
               />
               <ToggleRow
+                label="Minimize to System Tray"
+                desc="Keep My-Phone running in the background when you close the window"
+                checked={settings.minimizeToTray}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, minimizeToTray: v })
+                }
+              />
+              <ToggleRow
                 label="Do Not Disturb"
                 desc="Mute desktop popup notifications during meetings or focus time"
                 checked={settings.doNotDisturb}
@@ -1310,6 +1465,55 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {previewItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-6"
+          onClick={() => {
+            setPreviewItem(null);
+            setPreviewFullUrl(null);
+          }}
+        >
+          <div
+            className="max-h-full max-w-4xl space-y-3 rounded-2xl border border-slate-800 bg-slate-900 p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-4">
+              <p className="truncate text-sm font-medium text-slate-100">
+                {previewItem.name}
+              </p>
+              <div className="flex shrink-0 gap-2">
+                <a
+                  href={previewFullUrl ?? previewItem.thumb ?? "#"}
+                  download={previewItem.name}
+                  className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500"
+                >
+                  Download
+                </a>
+                <button
+                  onClick={() => {
+                    setPreviewItem(null);
+                    setPreviewFullUrl(null);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            <img
+              src={previewFullUrl ?? previewItem.thumb}
+              alt={previewItem.name}
+              className="max-h-[75vh] w-auto rounded-lg object-contain"
+            />
+            {!previewFullUrl && (
+              <p className="text-center text-xs text-slate-400">
+                Loading full resolution from phone over mTLS...
+              </p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

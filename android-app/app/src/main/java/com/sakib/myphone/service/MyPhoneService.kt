@@ -10,16 +10,23 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.media.Ringtone
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.sakib.myphone.data.PhoneDataProvider
 import com.sakib.myphone.network.PairingClient
 import com.sakib.myphone.security.IdentityManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -30,7 +37,12 @@ import java.util.UUID
 class MyPhoneService : Service() {
 
     private var webSocket: WebSocket? = null
-    private var ringtone: Ringtone? = null
+    private var ringPlayer: MediaPlayer? = null
+    private var previousAlarmVolume: Int? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var isStopping = false
+    private var reconnectRunnable: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,7 +64,23 @@ class MyPhoneService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIF_ID, buildPersistentNotification(pc.deviceName))
+        val notif = buildPersistentNotification(pc.deviceName)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        }
+        if (started.isFailure) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         connectWebSocket(identity, pc.host, pc.port, pc.certFingerprint)
         return START_STICKY
     }
@@ -63,11 +91,16 @@ class MyPhoneService : Service() {
         port: Int,
         expectedFingerprint: String
     ) {
-        val client = PairingClient(identity).buildPinnedClient(expectedFingerprint)
+        val client = runCatching {
+            PairingClient(identity).buildPinnedClient(expectedFingerprint)
+        }.getOrNull() ?: return
+
         val request = Request.Builder().url("wss://$host:$port/ws/v1").build()
+        _connectionState.value = "connecting"
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                _connectionState.value = "connected"
                 sendBatteryStatus()
             }
 
@@ -76,13 +109,30 @@ class MyPhoneService : Service() {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                stopRing()
+                _connectionState.value = "offline"
+                mainHandler.post { stopRing() }
+                scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                stopRing()
+                _connectionState.value = "offline"
+                mainHandler.post { stopRing() }
+                scheduleReconnect()
             }
         })
+    }
+
+    private fun scheduleReconnect() {
+        if (isStopping) return
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (isStopping) return@Runnable
+            val identity = IdentityManager(this)
+            val pc = identity.getTrustedPc() ?: return@Runnable
+            connectWebSocket(identity, pc.host, pc.port, pc.certFingerprint)
+        }
+        reconnectRunnable = r
+        mainHandler.postDelayed(r, 5000L)
     }
 
     private fun handleIncomingMessage(raw: String) {
@@ -92,13 +142,19 @@ class MyPhoneService : Service() {
 
         when (type) {
             "system.ring" -> {
-                if (payload.optString("action") == "start") startRing() else stopRing()
+                mainHandler.post {
+                    if (payload.optString("action") == "start") startRing() else stopRing()
+                }
             }
             "clipboard.set" -> {
                 val text = payload.optString("text")
                 if (text.isNotEmpty()) {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("My-Phone", text))
+                    mainHandler.post {
+                        runCatching {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("My-Phone", text))
+                        }
+                    }
                 }
             }
             "system.unpair" -> {
@@ -106,8 +162,27 @@ class MyPhoneService : Service() {
                 stopSelf()
             }
             "gallery.request" -> {
-                val items = PhoneDataProvider(this).listRecentMedia(limit = 60)
-                sendEvent("gallery.list", JSONObject().apply { put("items", items) })
+                Thread {
+                    val items = PhoneDataProvider(this).listRecentMedia(limit = 30)
+                    sendEvent("gallery.list", JSONObject().apply { put("items", items) })
+                }.start()
+            }
+            "gallery.full" -> {
+                val id = payload.optLong("id", -1L)
+                if (id > 0L) {
+                    Thread {
+                        val dataUrl = PhoneDataProvider(this).getFullImageDataUrl(id)
+                        if (dataUrl != null) {
+                            sendEvent(
+                                "gallery.full.response",
+                                JSONObject().apply {
+                                    put("id", id)
+                                    put("dataUrl", dataUrl)
+                                }
+                            )
+                        }
+                    }.start()
+                }
             }
             "calls.request" -> {
                 val items = PhoneDataProvider(this).listRecentCalls(limit = 60)
@@ -115,16 +190,24 @@ class MyPhoneService : Service() {
             }
             "contacts.request" -> {
                 val query = payload.optString("q", "")
-                val items = PhoneDataProvider(this).listContacts(query = query, limit = 100)
+                val items = PhoneDataProvider(this).listContacts(query = query, limit = 1000)
                 sendEvent("contacts.list", JSONObject().apply { put("items", items) })
+            }
+            "apps.request" -> {
+                Thread {
+                    val items = PhoneDataProvider(this).listInstalledApps()
+                    sendEvent("apps.list", JSONObject().apply { put("items", items) })
+                }.start()
             }
             "calls.dial" -> {
                 val number = payload.optString("number", "")
                 if (number.isNotBlank()) {
-                    val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching {
+                        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(dialIntent)
                     }
-                    startActivity(dialIntent)
                 }
             }
         }
@@ -142,34 +225,77 @@ class MyPhoneService : Service() {
     }
 
     private fun sendBatteryStatus() {
-        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
+        runCatching {
+            val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
 
-        sendEvent(
-            "system.battery",
-            JSONObject().apply {
-                put("level", pct)
-                put("charging", charging)
-            }
-        )
+            sendEvent(
+                "system.battery",
+                JSONObject().apply {
+                    put("level", pct)
+                    put("charging", charging)
+                }
+            )
+        }
     }
 
     private fun startRing() {
-        if (ringtone == null) {
+        runCatching {
+            if (ringPlayer?.isPlaying == true) return
+            stopRing()
+
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            if (curVol < maxVol) {
+                previousAlarmVolume = curVol
+                runCatching {
+                    audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+                }
+            }
+
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ringtone = RingtoneManager.getRingtone(this, uri)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                ?: return
+
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setDataSource(this@MyPhoneService, uri)
+                setVolume(1.0f, 1.0f)
+                isLooping = true
+                prepare()
+                start()
+            }
+            ringPlayer = player
         }
-        ringtone?.play()
     }
 
     private fun stopRing() {
-        ringtone?.stop()
+        runCatching {
+            ringPlayer?.let {
+                if (it.isPlaying) it.stop()
+                it.release()
+            }
+        }
+        ringPlayer = null
+        previousAlarmVolume?.let { prev ->
+            previousAlarmVolume = null
+            runCatching {
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, prev, 0)
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -205,8 +331,11 @@ class MyPhoneService : Service() {
     }
 
     override fun onDestroy() {
+        isStopping = true
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        _connectionState.value = "offline"
         stopRing()
-        webSocket?.close(1000, "Disconnected by user")
+        runCatching { webSocket?.close(1000, "Disconnected by user") }
         webSocket = null
         instance = null
         super.onDestroy()
@@ -216,6 +345,9 @@ class MyPhoneService : Service() {
         private const val CHANNEL_ID = "myphone_connection"
         private const val NOTIF_ID = 1001
         const val ACTION_DISCONNECT = "com.sakib.myphone.ACTION_DISCONNECT"
+
+        private val _connectionState = MutableStateFlow("offline")
+        val connectionState: StateFlow<String> = _connectionState
 
         @Volatile
         var instance: MyPhoneService? = null

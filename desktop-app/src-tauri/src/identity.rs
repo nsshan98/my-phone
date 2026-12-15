@@ -146,6 +146,37 @@ impl IdentityManager {
         self.save_trusted_devices(&devices)?;
         Ok(devices)
     }
+
+    pub fn touch_last_seen(&self, device_id: &str) -> Result<()> {
+        let mut devices = self.trusted_devices()?;
+        if let Some(d) = devices.iter_mut().find(|d| d.device_id == device_id) {
+            d.last_seen = Some(Utc::now());
+            self.save_trusted_devices(&devices)?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_expired_devices(&self, max_inactive_days: u32) -> Result<Vec<String>> {
+        if max_inactive_days == 0 {
+            return Ok(Vec::new());
+        }
+        let cutoff = Utc::now() - chrono::Duration::days(max_inactive_days as i64);
+        let devices = self.trusted_devices()?;
+        let mut removed = Vec::new();
+        let mut kept = Vec::new();
+        for d in devices {
+            let last = d.last_seen.unwrap_or(d.paired_at);
+            if last < cutoff {
+                removed.push(d.device_id);
+            } else {
+                kept.push(d);
+            }
+        }
+        if !removed.is_empty() {
+            self.save_trusted_devices(&kept)?;
+        }
+        Ok(removed)
+    }
 }
 
 fn generate_and_save_identity(
@@ -161,6 +192,9 @@ fn generate_and_save_identity(
     params
         .distinguished_name
         .push(DnType::OrganizationName, "My-Phone Local mTLS".to_string());
+    let now = Utc::now();
+    params.not_before = rcgen::date_time_ymd(now.format("%Y").to_string().parse().unwrap_or(2026) - 1, 1, 1);
+    params.not_after = rcgen::date_time_ymd(now.format("%Y").to_string().parse().unwrap_or(2026) + 10, 12, 31);
 
     let cert = params.self_signed(&key_pair)?;
     let cert_pem = cert.pem();
