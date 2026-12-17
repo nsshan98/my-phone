@@ -25,6 +25,8 @@ pub struct AppSettings {
     pub clipboard_mode: String, // "two_way" | "phone_to_pc" | "pc_to_phone" | "off"
     pub notification_sync: bool,
     pub download_folder: String,
+    #[serde(default)]
+    pub ask_where_to_save: bool,
     pub low_battery_alert_pct: u8,
     pub allow_phone_to_control_pc: bool,
 
@@ -72,6 +74,7 @@ impl Default for AppSettings {
             clipboard_mode: "two_way".to_string(),
             notification_sync: true,
             download_folder: default_download,
+            ask_where_to_save: false,
             low_battery_alert_pct: 20,
             allow_phone_to_control_pc: true,
 

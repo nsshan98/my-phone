@@ -73,4 +73,7 @@ dependencies {
 
     // QR scanning
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
+    // Biometric / device credential approval
+    implementation("androidx.biometric:biometric:1.1.0")
 }

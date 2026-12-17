@@ -53,46 +53,125 @@ fn platform_power_action(action: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+fn command_exists(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
 fn platform_media_action(action: &str) -> Result<(), String> {
     let result = match action {
         "play_pause" => Command::new("playerctl").arg("play-pause").spawn(),
         "next" => Command::new("playerctl").arg("next").spawn(),
         "prev" => Command::new("playerctl").arg("previous").spawn(),
-        "vol_up" => Command::new("pactl")
-            .args(["set-sink-volume", "@DEFAULT_SINK@", "+5%"])
-            .spawn(),
-        "vol_down" => Command::new("pactl")
-            .args(["set-sink-volume", "@DEFAULT_SINK@", "-5%"])
-            .spawn(),
-        "mute" => Command::new("pactl")
-            .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-            .spawn(),
+        "vol_up" => {
+            if command_exists("wpctl") {
+                Command::new("wpctl")
+                    .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"])
+                    .spawn()
+            } else {
+                Command::new("pactl")
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", "+5%"])
+                    .spawn()
+            }
+        }
+        "vol_down" => {
+            if command_exists("wpctl") {
+                Command::new("wpctl")
+                    .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+                    .spawn()
+            } else {
+                Command::new("pactl")
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", "-5%"])
+                    .spawn()
+            }
+        }
+        "mute" => {
+            if command_exists("wpctl") {
+                Command::new("wpctl")
+                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                    .spawn()
+            } else {
+                Command::new("pactl")
+                    .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+                    .spawn()
+            }
+        }
         _ => return Err(format!("Unsupported media action: {action}")),
     };
     result.map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "linux")]
+fn ensure_ydotoold_running() {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let sock = std::path::PathBuf::from(runtime_dir).join(".ydotool_socket");
+    if sock.exists() {
+        return;
+    }
+    if command_exists("ydotoold") {
+        let _ = Command::new("ydotoold")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn platform_mouse_action(kind: &str, dx: i32, dy: i32, button: &str) -> Result<(), String> {
-    let res = match kind {
-        "move" => Command::new("xdotool")
-            .args(["mousemove_relative", "--", &dx.to_string(), &dy.to_string()])
-            .spawn(),
-        "click" => {
-            let btn = match button {
-                "right" => "3",
-                "middle" => "2",
-                _ => "1",
-            };
-            Command::new("xdotool").args(["click", btn]).spawn()
-        }
-        "scroll" => {
-            let btn = if dy < 0 { "4" } else { "5" };
-            Command::new("xdotool").args(["click", btn]).spawn()
-        }
-        _ => return Err(format!("Unsupported mouse kind: {kind}")),
-    };
-    res.map(|_| ()).map_err(|e| e.to_string())
+    if command_exists("ydotool") {
+        ensure_ydotoold_running();
+        let res = match kind {
+            "move" => Command::new("ydotool")
+                .args(["mousemove", "--", &dx.to_string(), &dy.to_string()])
+                .spawn(),
+            "click" => {
+                // ydotool codes: 0xC0 = left click, 0xC1 = right click, 0xC2 = middle click
+                let code = match button {
+                    "right" => "0xC1",
+                    "middle" => "0xC2",
+                    _ => "0xC0",
+                };
+                Command::new("ydotool").args(["click", code]).spawn()
+            }
+            "scroll" => {
+                let wy = if dy < 0 { "1" } else { "-1" };
+                Command::new("ydotool")
+                    .args(["mousemove", "-w", "--", "0", wy])
+                    .spawn()
+            }
+            _ => return Err(format!("Unsupported mouse kind: {kind}")),
+        };
+        return res.map(|_| ()).map_err(|e| e.to_string());
+    }
+
+    if command_exists("xdotool") {
+        let res = match kind {
+            "move" => Command::new("xdotool")
+                .args(["mousemove_relative", "--", &dx.to_string(), &dy.to_string()])
+                .spawn(),
+            "click" => {
+                let btn = match button {
+                    "right" => "3",
+                    "middle" => "2",
+                    _ => "1",
+                };
+                Command::new("xdotool").args(["click", btn]).spawn()
+            }
+            "scroll" => {
+                let btn = if dy < 0 { "4" } else { "5" };
+                Command::new("xdotool").args(["click", btn]).spawn()
+            }
+            _ => return Err(format!("Unsupported mouse kind: {kind}")),
+        };
+        return res.map(|_| ()).map_err(|e| e.to_string());
+    }
+
+    Err("Install ydotool (Wayland) or xdotool (X11) for mouse control".to_string())
 }
 
 #[cfg(target_os = "linux")]

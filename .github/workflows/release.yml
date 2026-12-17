@@ -130,8 +130,8 @@ jobs:
       - name: Compute release version
         id: ver
         run: |
-          PATCH=$((GITHUB_RUN_NUMBER - 1))
-          echo "name=1.0.$PATCH" >> "$GITHUB_OUTPUT"
+          VERSION=$(jq -r .version desktop-app/package.json)
+          echo "name=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build signed release APK
         working-directory: android-app
@@ -177,8 +177,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          PATCH=$((GITHUB_RUN_NUMBER - 1))
-          TAG="v1.0.$PATCH"
+          VERSION=$(jq -r .version desktop-app/package.json)
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag || true
+          fi
           gh release create "$TAG" dist-release/* \
             --title "My Phone $TAG" \
             --notes "Automated production build from \`prod\` branch (Linux .deb/.AppImage, Windows .exe/.msi, Android signed release .apk)." \

@@ -47,6 +47,7 @@ export interface AppSettings {
   clipboardMode: "two_way" | "phone_to_pc" | "pc_to_phone" | "off";
   notificationSync: boolean;
   downloadFolder: string;
+  askWhereToSave: boolean;
   lowBatteryAlertPct: number;
   allowPhoneToControlPc: boolean;
 

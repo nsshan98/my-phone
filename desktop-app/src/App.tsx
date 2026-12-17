@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QRCodeSVG } from "qrcode.react";
@@ -9,6 +9,7 @@ import {
   FolderOpen,
   FolderSync,
   Images,
+  Info,
   Lock,
   MonitorSmartphone,
   Phone,
@@ -84,8 +85,21 @@ export default function App() {
   const [lastPhoneClipboard, setLastPhoneClipboard] = useState<string | null>(null);
   const [receivedFiles, setReceivedFiles] = useState<ReceivedFile[]>([]);
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
+  const [galleryQuery, setGalleryQuery] = useState("");
+  const [galleryHasMore, setGalleryHasMore] = useState(false);
+  const [galleryLoadingMore, setGalleryLoadingMore] = useState(false);
+  const [callsLoading, setCallsLoading] = useState(false);
+  const [contactsLoading, setContactsLoading] = useState(false);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [adbRefreshing, setAdbRefreshing] = useState(false);
+  const [refreshingQr, setRefreshingQr] = useState(false);
+  const [copiedWaylandCmd, setCopiedWaylandCmd] = useState(false);
+  const [showWaylandInfo, setShowWaylandInfo] = useState(false);
+  const galleryRequestedOffsetRef = useRef(0);
   const [previewItem, setPreviewItem] = useState<GalleryItem | null>(null);
   const [previewFullUrl, setPreviewFullUrl] = useState<string | null>(null);
+  const [previewSavedPath, setPreviewSavedPath] = useState<string | null>(null);
+  const [previewCopied, setPreviewCopied] = useState(false);
   const [calls, setCalls] = useState<CallEntry[]>([]);
   const [contacts, setContacts] = useState<ContactEntry[]>([]);
   const [contactQuery, setContactQuery] = useState("");
@@ -100,6 +114,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const generateQr = useCallback(async () => {
+    setRefreshingQr(true);
     try {
       const payload = await invoke<PairingPayload>("create_pairing_qr");
       setPairing(payload);
@@ -109,6 +124,8 @@ export default function App() {
       setError(null);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setRefreshingQr(false);
     }
   }, []);
 
@@ -149,7 +166,7 @@ export default function App() {
     if (tab !== "screen") return;
     invoke<string[]>("adb_auto_connect")
       .then((list) => setAdbDevices(list))
-      .catch(() => {});
+      .catch(() => { });
   }, [tab]);
 
   useEffect(() => {
@@ -192,33 +209,50 @@ export default function App() {
         const text = String(msg.payload.text ?? "");
         if (text) {
           setLastPhoneClipboard(text);
-          navigator.clipboard.writeText(text).catch(() => {});
+          navigator.clipboard.writeText(text).catch(() => { });
           const autoClear = Number(msg.payload.autoClearSec ?? 0);
           if (msg.payload.isSensitive && autoClear > 0) {
             setTimeout(() => {
               navigator.clipboard.readText().then((cur) => {
                 if (cur === text) {
-                  navigator.clipboard.writeText("").catch(() => {});
+                  navigator.clipboard.writeText("").catch(() => { });
                 }
-              }).catch(() => {});
+              }).catch(() => { });
             }, autoClear * 1000);
           }
         }
       } else if (msg.type === "gallery.list") {
         const items = (msg.payload.items ?? []) as GalleryItem[];
-        setGalleryItems(items);
+        const offset =
+          msg.payload.offset !== undefined
+            ? Number(msg.payload.offset)
+            : galleryRequestedOffsetRef.current;
+        const hasMore = Boolean(msg.payload.hasMore);
+        setGalleryHasMore(hasMore);
+        setGalleryLoadingMore(false);
+        setGalleryItems((prev) =>
+          offset === 0
+            ? items
+            : [
+              ...prev,
+              ...items.filter((it) => !prev.some((p) => p.id === it.id)),
+            ]
+        );
       } else if (msg.type === "gallery.full.response") {
         const url = String(msg.payload.dataUrl ?? "");
         if (url) setPreviewFullUrl(url);
       } else if (msg.type === "calls.list") {
         const items = (msg.payload.items ?? []) as CallEntry[];
         setCalls(items);
+        setCallsLoading(false);
       } else if (msg.type === "contacts.list") {
         const items = (msg.payload.items ?? []) as ContactEntry[];
         setContacts(items);
+        setContactsLoading(false);
       } else if (msg.type === "apps.list") {
         const items = (msg.payload.items ?? []) as { name: string; pkg: string }[];
         setPhoneApps(items);
+        setAppsLoading(false);
       }
     }).then((u) => unsubs.push(u));
     return () => {
@@ -318,13 +352,56 @@ export default function App() {
     });
   };
 
-  const sendEvent = async (eventType: string, payload: Record<string, unknown>) => {
+  const sendEvent = useCallback(async (eventType: string, payload: Record<string, unknown>) => {
     try {
       await invoke("send_ws_event", { eventType, payload });
       setSyncNotice(`Sent: ${eventType}`);
       setTimeout(() => setSyncNotice(null), 1800);
     } catch (e) {
       setError(String(e));
+    }
+  }, []);
+
+  const requestGalleryPage = useCallback(
+    async (offset: number) => {
+      if (galleryLoadingMore && offset > 0) return;
+      galleryRequestedOffsetRef.current = offset;
+      setGalleryLoadingMore(true);
+      try {
+        await sendEvent("gallery.request", { offset, limit: 100 });
+        window.setTimeout(() => setGalleryLoadingMore(false), 10000);
+      } catch {
+        setGalleryLoadingMore(false);
+      }
+    },
+    [galleryLoadingMore, sendEvent]
+  );
+
+  const handleLoadCalls = async () => {
+    setCallsLoading(true);
+    await sendEvent("calls.request", {});
+    window.setTimeout(() => setCallsLoading(false), 10000);
+  };
+
+  const handleLoadContacts = async () => {
+    setContactsLoading(true);
+    await sendEvent("contacts.request", {});
+    window.setTimeout(() => setContactsLoading(false), 10000);
+  };
+
+  const handleLoadPhoneApps = async () => {
+    setAppsLoading(true);
+    await sendEvent("apps.request", {});
+    window.setTimeout(() => setAppsLoading(false), 10000);
+  };
+
+  const handleMainScroll = (e: React.UIEvent<HTMLElement>) => {
+    if (tab !== "gallery" || !galleryHasMore || galleryLoadingMore || galleryQuery.trim()) {
+      return;
+    }
+    const el = e.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) {
+      requestGalleryPage(galleryItems.length);
     }
   };
 
@@ -346,6 +423,74 @@ export default function App() {
     setClipboardDraft("");
   };
 
+  const handleDownloadPreview = async () => {
+    if (!previewItem) return;
+    const dataUrl = previewFullUrl ?? previewItem.thumb;
+    if (!dataUrl) return;
+    try {
+      let targetPath: string | null = null;
+      if (settings?.askWhereToSave) {
+        targetPath = await invoke<string | null>("pick_save_file_path", {
+          defaultName: previewItem.name,
+        });
+        if (!targetPath) return; // User cancelled save dialog
+      }
+      const savedPath = await invoke<string>("save_gallery_image", {
+        name: previewItem.name,
+        dataUrl,
+        targetPath,
+      });
+      setPreviewSavedPath(savedPath);
+      const files = await invoke<ReceivedFile[]>("get_received_files");
+      setReceivedFiles(files);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleChooseDownloadFolder = async () => {
+    if (!settings) return;
+    try {
+      const folder = await invoke<string | null>("pick_download_folder");
+      if (folder) {
+        await handleSaveSettings({ ...settings, downloadFolder: folder });
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleCopyPreviewImage = async () => {
+    if (!previewItem) return;
+    const dataUrl = previewFullUrl ?? previewItem.thumb;
+    if (!dataUrl) return;
+    try {
+      const img = new Image();
+      img.src = dataUrl;
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("Failed to decode image"));
+      });
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable");
+      ctx.drawImage(img, 0, 0);
+      const pngBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/png")
+      );
+      if (!pngBlob) throw new Error("PNG conversion failed");
+      await navigator.clipboard.write([
+        new ClipboardItem({ "image/png": pngBlob }),
+      ]);
+      setPreviewCopied(true);
+      setTimeout(() => setPreviewCopied(false), 1800);
+    } catch (e) {
+      setError(`Copy image failed: ${e}`);
+    }
+  };
+
   const handleOpenFolder = async () => {
     try {
       await invoke("open_download_folder");
@@ -355,6 +500,7 @@ export default function App() {
   };
 
   const refreshAdbDevices = async () => {
+    setAdbRefreshing(true);
     try {
       const list = await invoke<string[]>("adb_devices");
       const running = await invoke<boolean>("is_screen_running");
@@ -362,6 +508,8 @@ export default function App() {
       setScreenRunning(running);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setAdbRefreshing(false);
     }
   };
 
@@ -457,11 +605,10 @@ export default function App() {
                   setTab(item.id);
                   setError(null);
                 }}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
-                  active
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "text-slate-400 hover:bg-slate-800/80 hover:text-slate-200"
-                }`}
+                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${active
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "text-slate-400 hover:bg-slate-800/80 hover:text-slate-200"
+                  }`}
               >
                 <Icon className="h-4 w-4" />
                 {item.label}
@@ -483,20 +630,18 @@ export default function App() {
           {tools && (
             <div className="mt-2 flex flex-wrap gap-1.5">
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                  tools.adbAvailable
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }`}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${tools.adbAvailable
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "bg-amber-500/15 text-amber-300"
+                  }`}
               >
                 adb {tools.adbAvailable ? "OK" : "Missing"}
               </span>
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                  tools.scrcpyAvailable
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }`}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${tools.scrcpyAvailable
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "bg-amber-500/15 text-amber-300"
+                  }`}
               >
                 scrcpy {tools.scrcpyAvailable ? "OK" : "Missing"}
               </span>
@@ -506,7 +651,7 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-6">
+      <main onScroll={handleMainScroll} className="flex-1 overflow-y-auto p-6">
         {error && (
           <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
             <span>{error}</span>
@@ -532,10 +677,11 @@ export default function App() {
               </div>
               <button
                 onClick={generateQr}
-                className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700"
+                disabled={refreshingQr}
+                className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-60"
               >
-                <RefreshCw className="h-4 w-4" />
-                Refresh QR
+                <RefreshCw className={`h-4 w-4 ${refreshingQr ? "animate-spin" : ""}`} />
+                {refreshingQr ? "Refreshing..." : "Refresh QR"}
               </button>
             </header>
 
@@ -674,11 +820,10 @@ export default function App() {
                         <div className="flex items-center gap-2">
                           <p className="text-sm font-medium">{d.deviceName}</p>
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                              connectedIds.includes(d.deviceId)
-                                ? "bg-emerald-500/15 text-emerald-300"
-                                : "bg-slate-800 text-slate-400"
-                            }`}
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${connectedIds.includes(d.deviceId)
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-slate-800 text-slate-400"
+                              }`}
                           >
                             {connectedIds.includes(d.deviceId)
                               ? "Connected"
@@ -722,11 +867,10 @@ export default function App() {
                 )}
                 <button
                   onClick={handleToggleRing}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                    ringing
-                      ? "bg-rose-600 text-white hover:bg-rose-500"
-                      : "border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
-                  }`}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ringing
+                    ? "bg-rose-600 text-white hover:bg-rose-500"
+                    : "border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                    }`}
                 >
                   <Volume2 className="h-3.5 w-3.5" />
                   {ringing ? "Stop Ringing" : "Ring My Phone"}
@@ -822,59 +966,114 @@ export default function App() {
                 </p>
               </div>
               <button
-                onClick={() => sendEvent("gallery.request", {})}
-                className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
+                onClick={() => requestGalleryPage(0)}
+                disabled={galleryLoadingMore}
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-60"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {galleryItems.length > 0 ? "Refresh Gallery" : "Load Gallery"}
+                <RefreshCw className={`h-3.5 w-3.5 ${galleryLoadingMore ? "animate-spin" : ""}`} />
+                {galleryLoadingMore
+                  ? "Loading..."
+                  : galleryItems.length > 0
+                  ? "Refresh Gallery"
+                  : "Load Gallery"}
               </button>
             </header>
 
             <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-              <h3 className="mb-4 text-sm font-semibold text-slate-200">
-                Recent Photos ({galleryItems.length})
-              </h3>
-              {galleryItems.length === 0 ? (
-                <p className="text-sm text-slate-400">
-                  Click "Load Gallery" while your phone is connected.
-                </p>
-              ) : (
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-                  {galleryItems.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        setPreviewItem(item);
-                        setPreviewFullUrl(null);
-                        sendEvent("gallery.full", { id: item.id });
-                      }}
-                      className="group overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70 text-left transition hover:border-emerald-500/60"
-                    >
-                      {item.thumb ? (
-                        <img
-                          src={item.thumb}
-                          alt={item.name}
-                          className="h-44 w-full object-cover transition duration-200 group-hover:scale-105"
+              {(() => {
+                const gq = galleryQuery.trim().toLowerCase();
+                const filteredGallery = gq
+                  ? galleryItems.filter((item) =>
+                      item.name.toLowerCase().includes(gq)
+                    )
+                  : galleryItems;
+                return (
+                  <>
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                      <h3 className="text-sm font-semibold text-slate-200">
+                        Recent Photos ({filteredGallery.length}
+                        {gq ? ` / ${galleryItems.length}` : ""})
+                      </h3>
+                      <div className="flex gap-2">
+                        <input
+                          value={galleryQuery}
+                          onChange={(e) => setGalleryQuery(e.target.value)}
+                          placeholder="Search by file name..."
+                          className="w-56 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
                         />
-                      ) : (
-                        <div className="flex h-44 w-full items-center justify-center bg-slate-900 text-xs text-slate-500">
-                          No preview
-                        </div>
-                      )}
-                      <div className="p-2.5 text-xs">
-                        <p className="truncate font-medium text-slate-100">
-                          {item.name}
-                        </p>
-                        <p className="mt-0.5 text-slate-400">
-                          {(item.sizeBytes / 1024).toFixed(0)} KB •{" "}
-                          {item.mimeType}
-                        </p>
+                        {galleryQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setGalleryQuery("")}
+                            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+                          >
+                            Clear
+                          </button>
+                        )}
                       </div>
-                    </button>
-                  ))}
-                </div>
-              )}
+                    </div>
+                    {galleryItems.length === 0 ? (
+                      <p className="text-sm text-slate-400">
+                        Click "Load Gallery" while your phone is connected.
+                      </p>
+                    ) : filteredGallery.length === 0 ? (
+                      <p className="text-sm text-slate-400">
+                        No photos matching "{galleryQuery}".
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+                        {filteredGallery.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              setPreviewItem(item);
+                              setPreviewFullUrl(null);
+                              setPreviewSavedPath(null);
+                              setPreviewCopied(false);
+                              sendEvent("gallery.full", { id: item.id });
+                            }}
+                            className="group overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70 text-left transition hover:border-emerald-500/60"
+                          >
+                            {item.thumb ? (
+                              <img
+                                src={item.thumb}
+                                alt={item.name}
+                                className="h-44 w-full object-cover transition duration-200 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="flex h-44 w-full items-center justify-center bg-slate-900 text-xs text-slate-500">
+                                No preview
+                              </div>
+                            )}
+                            <div className="p-2.5 text-xs">
+                              <p className="truncate font-medium text-slate-100">
+                                {item.name}
+                              </p>
+                              <p className="mt-0.5 text-slate-400">
+                                {(item.sizeBytes / 1024).toFixed(0)} KB •{" "}
+                                {item.mimeType}
+                              </p>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {galleryHasMore && !gq && (
+                      <div className="mt-5 flex justify-center">
+                        <button
+                          type="button"
+                          disabled={galleryLoadingMore}
+                          onClick={() => requestGalleryPage(galleryItems.length)}
+                          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-60"
+                        >
+                          {galleryLoadingMore ? "Loading next 100 photos..." : "Load More Photos"}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </section>
           </div>
         )}
@@ -890,16 +1089,20 @@ export default function App() {
               </div>
               <div className="flex gap-2">
                 <button
-                  onClick={() => sendEvent("calls.request", {})}
-                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                  onClick={handleLoadCalls}
+                  disabled={callsLoading}
+                  className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-60"
                 >
-                  Load Calls
+                  <RefreshCw className={`h-3.5 w-3.5 ${callsLoading ? "animate-spin" : ""}`} />
+                  {callsLoading ? "Loading Calls..." : "Load Calls"}
                 </button>
                 <button
-                  onClick={() => sendEvent("contacts.request", {})}
-                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                  onClick={handleLoadContacts}
+                  disabled={contactsLoading}
+                  className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-60"
                 >
-                  Load Contacts
+                  <RefreshCw className={`h-3.5 w-3.5 ${contactsLoading ? "animate-spin" : ""}`} />
+                  {contactsLoading ? "Loading Contacts..." : "Load Contacts"}
                 </button>
               </div>
             </header>
@@ -947,10 +1150,10 @@ export default function App() {
                 const q = contactQuery.trim().toLowerCase();
                 const filteredContacts = q
                   ? contacts.filter(
-                      (ct) =>
-                        ct.name.toLowerCase().includes(q) ||
-                        ct.number.replace(/[\s-]/g, "").includes(q.replace(/[\s-]/g, ""))
-                    )
+                    (ct) =>
+                      ct.name.toLowerCase().includes(q) ||
+                      ct.number.replace(/[\s-]/g, "").includes(q.replace(/[\s-]/g, ""))
+                  )
                   : contacts;
                 return (
                   <>
@@ -1110,9 +1313,11 @@ export default function App() {
                   </button>
                   <button
                     onClick={refreshAdbDevices}
-                    className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                    disabled={adbRefreshing}
+                    className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-60"
                   >
-                    Refresh
+                    <RefreshCw className={`h-3.5 w-3.5 ${adbRefreshing ? "animate-spin" : ""}`} />
+                    {adbRefreshing ? "Checking..." : "Refresh"}
                   </button>
                 </div>
 
@@ -1192,8 +1397,8 @@ export default function App() {
                 {savingSettings
                   ? "Saving..."
                   : savedNotice
-                  ? "Saved ✓"
-                  : ""}
+                    ? "Saved ✓"
+                    : ""}
               </span>
             </header>
 
@@ -1222,14 +1427,84 @@ export default function App() {
                   handleSaveSettings({ ...settings, biometricApproval: v })
                 }
               />
-              <ToggleRow
-                label="Allow Phone to Control PC"
-                desc="Enable power control, media remote, touchpad, and PC file browser"
-                checked={settings.allowPhoneToControlPc}
-                onChange={(v) =>
-                  handleSaveSettings({ ...settings, allowPhoneToControlPc: v })
-                }
-              />
+              <div className="py-2.5">
+                <ToggleRow
+                  label="Allow Phone to Control PC"
+                  desc="Enable power, media, volume, and touchpad from your phone"
+                  checked={settings.allowPhoneToControlPc}
+                  onChange={(v) =>
+                    handleSaveSettings({ ...settings, allowPhoneToControlPc: v })
+                  }
+                />
+                {settings.allowPhoneToControlPc && (
+                  <div className="mt-2 rounded-xl bg-slate-950/60 p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-slate-300">
+                        Ubuntu Wayland Touchpad (One-time permission):
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowWaylandInfo((v) => !v)}
+                          title="What does this command do?"
+                          className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                        >
+                          <Info className="h-3 w-3" />
+                          {showWaylandInfo ? "Hide Info" : "Info"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cmd = `sudo usermod -aG input "$USER" && echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/80-uinput.rules && sudo udevadm control --reload-rules && sudo udevadm trigger`;
+                            navigator.clipboard.writeText(cmd);
+                            setCopiedWaylandCmd(true);
+                            setTimeout(() => setCopiedWaylandCmd(false), 1800);
+                          }}
+                          className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-slate-700"
+                        >
+                          {copiedWaylandCmd ? "Copied ✓" : "Copy Command"}
+                        </button>
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Run once, re-login, then start <code className="text-slate-300">ydotoold &amp;</code> (X11/Mint works without this).
+                    </p>
+                    {showWaylandInfo && (
+                      <ul className="mt-2.5 space-y-1.5 border-t border-slate-800 pt-2.5 text-[11px] text-slate-300">
+                        <li>
+                          <code className="text-emerald-300">usermod -aG input "$USER"</code> — Adds your user to the <code>input</code> group so <code>ydotool</code> can move the cursor without root.
+                        </li>
+                        <li>
+                          <code className="text-emerald-300">echo ... | tee .../80-uinput.rules</code> — Grants the <code>input</code> group access (<code>0660</code>) to <code>/dev/uinput</code>.
+                        </li>
+                        <li>
+                          <code className="text-emerald-300">udevadm control --reload-rules</code> — Reloads Linux device permission rules.
+                        </li>
+                        <li>
+                          <code className="text-emerald-300">udevadm trigger</code> — Applies the new rule immediately without a full reboot (only re-login is needed for group membership).
+                        </li>
+                        <li className="flex items-center justify-between gap-2 pt-1 text-slate-400">
+                          <span>
+                            Want to remove this permission later?
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const revert = `sudo gpasswd -d "$USER" input && sudo rm -f /etc/udev/rules.d/80-uinput.rules && sudo udevadm control --reload-rules && sudo udevadm trigger`;
+                              navigator.clipboard.writeText(revert);
+                              setCopiedWaylandCmd(true);
+                              setTimeout(() => setCopiedWaylandCmd(false), 1800);
+                            }}
+                            className="shrink-0 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            Copy Revert Command
+                          </button>
+                        </li>
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
               <div className="py-2.5">
                 <ToggleRow
                   label="Auto-Expire Inactive Devices"
@@ -1256,11 +1531,10 @@ export default function App() {
                               autoExpireDays: days,
                             })
                           }
-                          className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                            active
-                              ? "bg-emerald-600 text-white"
-                              : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
-                          }`}
+                          className={`rounded-full px-3 py-1 text-xs font-medium transition ${active
+                            ? "bg-emerald-600 text-white"
+                            : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                            }`}
                         >
                           {days} days
                         </button>
@@ -1302,10 +1576,16 @@ export default function App() {
                 </p>
                 <button
                   type="button"
-                  onClick={() => sendEvent("apps.request", {})}
-                  className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                  onClick={handleLoadPhoneApps}
+                  disabled={appsLoading}
+                  className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-60"
                 >
-                  {phoneApps.length > 0 ? "Refresh Phone Apps" : "Load Phone Apps"}
+                  <RefreshCw className={`h-3 w-3 ${appsLoading ? "animate-spin" : ""}`} />
+                  {appsLoading
+                    ? "Loading Apps..."
+                    : phoneApps.length > 0
+                    ? "Refresh Phone Apps"
+                    : "Load Phone Apps"}
                 </button>
               </div>
               <div className="mb-2 flex gap-2">
@@ -1429,6 +1709,33 @@ export default function App() {
                 </select>
               </div>
 
+              <div className="flex items-center justify-between gap-4 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-slate-100">
+                    Default Download Folder
+                  </p>
+                  <p className="truncate font-mono text-xs text-slate-400">
+                    {settings.downloadFolder}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleChooseDownloadFolder}
+                  className="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Browse...
+                </button>
+              </div>
+
+              <ToggleRow
+                label="Ask where to save each file"
+                desc="Open Save As dialog when downloading photos (off = save directly to default folder)"
+                checked={settings.askWhereToSave}
+                onChange={(v) =>
+                  handleSaveSettings({ ...settings, askWhereToSave: v })
+                }
+              />
+
               <ToggleRow
                 label="Turn Phone Screen Off (scrcpy)"
                 desc="Saves battery and keeps phone display black during PC control"
@@ -1472,6 +1779,7 @@ export default function App() {
           onClick={() => {
             setPreviewItem(null);
             setPreviewFullUrl(null);
+            setPreviewSavedPath(null);
           }}
         >
           <div
@@ -1483,17 +1791,25 @@ export default function App() {
                 {previewItem.name}
               </p>
               <div className="flex shrink-0 gap-2">
-                <a
-                  href={previewFullUrl ?? previewItem.thumb ?? "#"}
-                  download={previewItem.name}
+                <button
+                  type="button"
+                  onClick={handleCopyPreviewImage}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  {previewCopied ? "Copied ✓" : "Copy"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadPreview}
                   className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500"
                 >
-                  Download
-                </a>
+                  {previewSavedPath ? "Saved ✓" : "Download"}
+                </button>
                 <button
                   onClick={() => {
                     setPreviewItem(null);
                     setPreviewFullUrl(null);
+                    setPreviewSavedPath(null);
                   }}
                   className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs text-slate-200 hover:bg-slate-700"
                 >
@@ -1506,11 +1822,15 @@ export default function App() {
               alt={previewItem.name}
               className="max-h-[75vh] w-auto rounded-lg object-contain"
             />
-            {!previewFullUrl && (
+            {previewSavedPath ? (
+              <p className="text-center text-xs text-emerald-300">
+                Saved to {previewSavedPath}
+              </p>
+            ) : !previewFullUrl ? (
               <p className="text-center text-xs text-slate-400">
                 Loading full resolution from phone over mTLS...
               </p>
-            )}
+            ) : null}
           </div>
         </div>
       )}
@@ -1555,14 +1875,12 @@ function ToggleRow({
         role="switch"
         aria-checked={checked}
         onClick={() => onChange(!checked)}
-        className={`relative h-6 w-11 shrink-0 rounded-full transition ${
-          checked ? "bg-emerald-500" : "bg-slate-700"
-        }`}
+        className={`relative h-6 w-11 shrink-0 rounded-full transition ${checked ? "bg-emerald-500" : "bg-slate-700"
+          }`}
       >
         <span
-          className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition ${
-            checked ? "left-5.5" : "left-0.5"
-          }`}
+          className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition ${checked ? "left-5.5" : "left-0.5"
+            }`}
         />
       </button>
     </div>

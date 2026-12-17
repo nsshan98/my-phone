@@ -18,6 +18,14 @@ Every push to the **`prod`** branch triggers [`.github/workflows/release.yml`](.
 
 Only the **latest 3 releases** are kept automatically (older releases and tags are cleaned up).
 
+### Smart Version Bump & Release (`./scripts/release.sh`)
+
+Run the interactive release helper to analyze your changes, confirm the next Semantic Version (`1.0.1` patch, `1.1.0` minor, `2.0.0` major, or keep current), update all desktop & Android version files, and push to `main` + `prod`:
+
+```bash
+./scripts/release.sh
+```
+
 ### Required GitHub Secrets (for Android Release Signing)
 
 Add these under **Repo → Settings → Secrets and variables → Actions**:
@@ -53,6 +61,21 @@ Install `.deb`:
 ```bash
 sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 ```
+*(The `.deb` automatically installs `adb`, `scrcpy`, `playerctl`, `xdotool`, `ydotool`, and `zenity`.)*
+
+#### One-Time Ubuntu Wayland Setup (Optional — for Wireless Touchpad)
+On X11 / Linux Mint, Wireless Touchpad works out of the box with `xdotool`. On **Ubuntu Wayland**, Linux requires one-time `/dev/uinput` permission for `ydotool`:
+```bash
+sudo usermod -aG input "$USER"
+echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/80-uinput.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+Log out and log back in, then start `ydotoold &` (or enable its user service).
+
+To remove this permission later:
+```bash
+sudo gpasswd -d "$USER" input && sudo rm -f /etc/udev/rules.d/80-uinput.rules && sudo udevadm control --reload-rules && sudo udevadm trigger
+```
 
 ### Windows (PowerShell)
 ```powershell
@@ -62,6 +85,15 @@ npm run tauri build -- --bundles nsis,msi
 ```
 
 ### Android (`.apk`)
+1. Download and install the signed release `.apk` on your Android phone.
+2. Open **My Phone** and tap **Scan PC QR Code to Pair** (grant **Camera** permission when asked).
+3. Under **Permissions & Features**, tap **Allow** only for what you want to share:
+   - **Connection Alert** (persistent status & Disconnect button)
+   - **Gallery Access** (choose **Allow all** to browse all photos)
+   - **Contacts Access** & **Call Log Access**
+4. *(Recommended for background sync while locked)*: **App Info → Battery saver → No restrictions**.
+
+#### Building Android APK Locally
 ```bash
 # Release (signed)
 export KEYSTORE_PATH=/path/to/my-phone-release.jks

@@ -1,6 +1,8 @@
 package com.sakib.myphone
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -10,11 +12,16 @@ import android.provider.Settings
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +31,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,13 +44,16 @@ import com.sakib.myphone.data.PhoneIdentity
 import com.sakib.myphone.data.TrustedPc
 import com.sakib.myphone.network.PairingClient
 import com.sakib.myphone.security.IdentityManager
+import com.sakib.myphone.security.SecurityPolicy
 import com.sakib.myphone.service.MyPhoneService
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private lateinit var identityManager: IdentityManager
     private lateinit var pairingClient: PairingClient
+    private lateinit var securityPolicy: SecurityPolicy
 
     private var onQrScanned: ((String) -> Unit)? = null
 
@@ -75,10 +86,47 @@ class MainActivity : ComponentActivity() {
         startActivity(intent)
     }
 
+    private fun requireBiometricIfEnabled(
+        actionKey: String,
+        title: String,
+        subtitle: String,
+        onFallbackConfirm: (String, String, () -> Unit) -> Unit,
+        onApproved: () -> Unit
+    ) {
+        if (!securityPolicy.isBiometricApprovalEnabled() || !securityPolicy.isActionApprovalRequired(actionKey)) {
+            onApproved()
+            return
+        }
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val canAuth = BiometricManager.from(this).canAuthenticate(authenticators)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            onFallbackConfirm(title, subtitle, onApproved)
+            return
+        }
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onApproved()
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(authenticators)
+            .build()
+        prompt.authenticate(info)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         identityManager = IdentityManager(this)
         pairingClient = PairingClient(identityManager)
+        securityPolicy = SecurityPolicy(this)
 
         setContent {
             val scope = rememberCoroutineScope()
@@ -86,8 +134,58 @@ class MainActivity : ComponentActivity() {
             var trustedPc by remember { mutableStateOf<TrustedPc?>(null) }
             var serviceActive by remember { mutableStateOf(MyPhoneService.instance != null) }
             val connState by MyPhoneService.connectionState.collectAsState()
+            var autoConnectEnabled by remember { mutableStateOf(securityPolicy.isAutoConnectEnabled()) }
+            var biometricEnabled by remember { mutableStateOf(securityPolicy.isBiometricApprovalEnabled()) }
+            var approvalActions by remember { mutableStateOf(securityPolicy.getApprovalActions()) }
+            var pendingFallbackApproval by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
             var status by remember { mutableStateOf<String?>(null) }
             var error by remember { mutableStateOf<String?>(null) }
+
+            fun runProtected(
+                actionKey: String,
+                title: String,
+                subtitle: String,
+                onApproved: () -> Unit
+            ) {
+                requireBiometricIfEnabled(
+                    actionKey = actionKey,
+                    title = title,
+                    subtitle = subtitle,
+                    onFallbackConfirm = { t, s, cb ->
+                        pendingFallbackApproval = Triple(t, s, cb)
+                    },
+                    onApproved = onApproved
+                )
+            }
+
+            pendingFallbackApproval?.let { (title, subtitle, onApproved) ->
+                AlertDialog(
+                    onDismissRequest = { pendingFallbackApproval = null },
+                    title = { Text(title) },
+                    text = {
+                        Text("$subtitle\n\n(No biometric or screen lock PIN is set on this device — confirm to proceed.)")
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                pendingFallbackApproval = null
+                                onApproved()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFBE123C),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text("Confirm")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingFallbackApproval = null }) {
+                            Text("Cancel")
+                        }
+                    }
+                )
+            }
 
             val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.READ_MEDIA_IMAGES
@@ -158,7 +256,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 identity = identityManager.ensureIdentity()
                 trustedPc = identityManager.getTrustedPc()
-                if (trustedPc != null && MyPhoneService.instance == null) {
+                if (trustedPc != null && autoConnectEnabled && MyPhoneService.instance == null) {
                     startSyncService()
                     serviceActive = true
                 }
@@ -312,11 +410,17 @@ class MainActivity : ComponentActivity() {
                                     }
                                     Button(
                                         onClick = {
-                                            stopSyncService()
-                                            serviceActive = false
-                                            identityManager.unpairPc()
-                                            trustedPc = null
-                                            status = "Unpaired and removed PC fingerprint"
+                                            runProtected(
+                                                SecurityPolicy.ACTION_UNPAIR,
+                                                "Unpair PC",
+                                                "Verify identity to unpair ${trustedPc!!.deviceName}"
+                                            ) {
+                                                stopSyncService()
+                                                serviceActive = false
+                                                identityManager.unpairPc()
+                                                trustedPc = null
+                                                status = "Unpaired and removed PC fingerprint"
+                                            }
                                         },
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = Color(0xFFBE123C),
@@ -328,11 +432,216 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
 
-                                OutlinedButton(
-                                    onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
-                                    modifier = Modifier.fillMaxWidth()
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Send File to PC", color = emerald)
+                                    OutlinedButton(
+                                        onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Send File", color = emerald, fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString().orEmpty()
+                                            if (text.isBlank()) {
+                                                error = "Phone clipboard is empty"
+                                            } else if (MyPhoneService.instance == null || connState != "connected") {
+                                                error = "Connect to PC first"
+                                            } else {
+                                                MyPhoneService.instance?.sendEvent(
+                                                    "clipboard.set",
+                                                    JSONObject().apply {
+                                                        put("text", text)
+                                                        put("source", "phone")
+                                                        put("isSensitive", false)
+                                                        put("autoClearSec", 0)
+                                                    }
+                                                )
+                                                error = null
+                                                status = "Sent clipboard to PC"
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Send Clipboard", color = emerald, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (connState == "connected") {
+                            var pendingPowerAction by remember { mutableStateOf<String?>(null) }
+
+                            pendingPowerAction?.let { act ->
+                                AlertDialog(
+                                    onDismissRequest = { pendingPowerAction = null },
+                                    title = { Text("Confirm PC ${act.replaceFirstChar { it.uppercase() }}") },
+                                    text = { Text("Are you sure you want to $act ${trustedPc!!.deviceName}?") },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                runProtected(
+                                                    SecurityPolicy.ACTION_PC_POWER,
+                                                    "Confirm PC ${act.replaceFirstChar { it.uppercase() }}",
+                                                    "Verify identity to $act ${trustedPc!!.deviceName}"
+                                                ) {
+                                                    MyPhoneService.instance?.sendEvent(
+                                                        "pc.power",
+                                                        JSONObject().apply { put("action", act) }
+                                                    )
+                                                    status = "Sent power command: $act"
+                                                    pendingPowerAction = null
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Color(0xFFBE123C),
+                                                contentColor = Color.White
+                                            )
+                                        ) {
+                                            Text("Confirm")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { pendingPowerAction = null }) {
+                                            Text("Cancel")
+                                        }
+                                    }
+                                )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = cardBg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        "PC Remote Control",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        RemoteChip("Prev", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent("pc.media", JSONObject().apply { put("action", "prev") })
+                                        }
+                                        RemoteChip("Play/Pause", Modifier.weight(1.3f)) {
+                                            MyPhoneService.instance?.sendEvent("pc.media", JSONObject().apply { put("action", "play_pause") })
+                                        }
+                                        RemoteChip("Next", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent("pc.media", JSONObject().apply { put("action", "next") })
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        RemoteChip("Vol -", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent("pc.media", JSONObject().apply { put("action", "vol_down") })
+                                        }
+                                        RemoteChip("Mute", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent("pc.media", JSONObject().apply { put("action", "mute") })
+                                        }
+                                        RemoteChip("Vol +", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent("pc.media", JSONObject().apply { put("action", "vol_up") })
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        RemoteChip("Lock", Modifier.weight(1f)) {
+                                            runProtected(
+                                                SecurityPolicy.ACTION_PC_LOCK,
+                                                "Confirm PC Lock",
+                                                "Verify identity to lock ${trustedPc!!.deviceName}"
+                                            ) {
+                                                MyPhoneService.instance?.sendEvent("pc.power", JSONObject().apply { put("action", "lock") })
+                                                status = "Sent power command: lock"
+                                            }
+                                        }
+                                        RemoteChip("Sleep", Modifier.weight(1f)) {
+                                            pendingPowerAction = "sleep"
+                                        }
+                                        RemoteChip("Restart", Modifier.weight(1f)) {
+                                            pendingPowerAction = "restart"
+                                        }
+                                        RemoteChip("Off", Modifier.weight(1f)) {
+                                            pendingPowerAction = "shutdown"
+                                        }
+                                    }
+
+                                    // Wireless Touchpad
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(110.dp)
+                                            .background(Color(0xFF020617), RoundedCornerShape(12.dp))
+                                            .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp))
+                                            .pointerInput(Unit) {
+                                                detectDragGestures { change, dragAmount ->
+                                                    change.consume()
+                                                    val dx = (dragAmount.x * 1.5f).toInt()
+                                                    val dy = (dragAmount.y * 1.5f).toInt()
+                                                    if (dx != 0 || dy != 0) {
+                                                        MyPhoneService.instance?.sendEvent(
+                                                            "pc.mouse",
+                                                            JSONObject().apply {
+                                                                put("kind", "move")
+                                                                put("dx", dx)
+                                                                put("dy", dy)
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "Touchpad — drag to move PC cursor",
+                                            color = Color(0xFF64748B),
+                                            fontSize = 12.sp
+                                        )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        RemoteChip("Left Click", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent(
+                                                "pc.mouse",
+                                                JSONObject().apply {
+                                                    put("kind", "click")
+                                                    put("dx", 0)
+                                                    put("dy", 0)
+                                                    put("button", "left")
+                                                }
+                                            )
+                                        }
+                                        RemoteChip("Right Click", Modifier.weight(1f)) {
+                                            MyPhoneService.instance?.sendEvent(
+                                                "pc.mouse",
+                                                JSONObject().apply {
+                                                    put("kind", "click")
+                                                    put("dx", 0)
+                                                    put("dy", 0)
+                                                    put("button", "right")
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -412,16 +721,140 @@ class MainActivity : ComponentActivity() {
                                 onAllow = { callLogLauncher.launch(Manifest.permission.READ_CALL_LOG) },
                                 onManage = { openAppSettings() }
                             )
+
+                            HorizontalDivider(color = Color(0xFF1E293B))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text("Auto-Connect on Open", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text("Automatically connect to paired PC when opening app", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                }
+                                Switch(
+                                    checked = autoConnectEnabled,
+                                    onCheckedChange = {
+                                        autoConnectEnabled = it
+                                        securityPolicy.setAutoConnectEnabled(it)
+                                    }
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text("Require Approval", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "Uses Fingerprint/Face, Device PIN/Pattern, or a Confirm dialog if no screen lock is set",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Switch(
+                                    checked = biometricEnabled,
+                                    onCheckedChange = {
+                                        biometricEnabled = it
+                                        securityPolicy.setBiometricApprovalEnabled(it)
+                                    }
+                                )
+                            }
+
+                            if (biometricEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFF0F172A),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "Protected Actions (Require Approval)",
+                                            color = Color(0xFFCBD5E1),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        val actionItems = listOf(
+                                            SecurityPolicy.ACTION_PC_LOCK to "PC Lock",
+                                            SecurityPolicy.ACTION_PC_POWER to "PC Sleep / Restart / Off",
+                                            SecurityPolicy.ACTION_UNPAIR to "Unpair PC",
+                                            SecurityPolicy.ACTION_RESET_IDENTITY to "Reset Identity Certificate"
+                                        )
+                                        actionItems.forEach { (key, label) ->
+                                            val checked = key in approvalActions
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        securityPolicy.setActionApprovalRequired(key, !checked)
+                                                        approvalActions = securityPolicy.getApprovalActions()
+                                                    },
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(label, color = Color.White, fontSize = 13.sp)
+                                                Checkbox(
+                                                    checked = checked,
+                                                    onCheckedChange = { isChecked ->
+                                                        securityPolicy.setActionApprovalRequired(key, isChecked)
+                                                        approvalActions = securityPolicy.getApprovalActions()
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = Color(0xFF1E293B))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        "Background Sync Tip",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        "Set Battery saver to 'No restrictions' so gallery & remote work while locked.",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { openAppSettings() },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("App Settings", fontSize = 11.sp)
+                                }
+                            }
                         }
                     }
 
                     OutlinedButton(
                         onClick = {
-                            stopSyncService()
-                            serviceActive = false
-                            identity = identityManager.resetIdentity()
-                            trustedPc = null
-                            status = "Identity reset — new certificate generated"
+                            runProtected(
+                                SecurityPolicy.ACTION_RESET_IDENTITY,
+                                "Reset Identity Certificate",
+                                "This will unpair your PC and generate a new mTLS certificate"
+                            ) {
+                                stopSyncService()
+                                serviceActive = false
+                                identity = identityManager.resetIdentity()
+                                trustedPc = null
+                                status = "Identity reset — new certificate generated"
+                            }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -473,5 +906,20 @@ private fun PermissionRow(
                 Text("Allow", fontSize = 12.sp)
             }
         }
+    }
+}
+
+@Composable
+private fun RemoteChip(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+    ) {
+        Text(label, fontSize = 11.sp, color = Color(0xFFE2E8F0), maxLines = 1)
     }
 }

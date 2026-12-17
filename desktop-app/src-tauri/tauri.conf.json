@@ -26,7 +26,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage"],
+    "targets": [
+      "deb",
+      "appimage"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -36,7 +39,14 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["adb", "scrcpy"]
+        "depends": [
+          "adb",
+          "scrcpy",
+          "playerctl",
+          "xdotool",
+          "ydotool",
+          "zenity"
+        ]
       }
     }
   }

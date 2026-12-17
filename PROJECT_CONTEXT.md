@@ -153,24 +153,24 @@
 
 ---
 
-## 6. Play Protect Issue & Current Android Manifest State
+## 6. Play Protect & Final v1.0.0 Feature Set
 
-- When the user copied the first `app-debug.apk` directly to their phone, **Google Play Protect blocked installation**.
-- **Root cause:** Sideloaded debug-signed APKs requesting `SEND_SMS`, `READ_CALL_LOG`, `CALL_PHONE`, and `BIND_NOTIFICATION_LISTENER_SERVICE` are heavily flagged by Play Protect Enhanced Fraud Protection on Android 13–15.
-- **Action taken:**
-  1. Temporarily removed `SEND_SMS`, `READ_CALL_LOG`, `CALL_PHONE`, and the `PhoneNotificationListener` `<service>` declaration from `android-app/app/src/main/AndroidManifest.xml` (all Kotlin files remain in the repo so they can be re-enabled when installing via `adb install -r`).
-  2. Updated `MainActivity.kt` so that immediately after QR pairing succeeds (and when reopening with a saved PC), `MyPhoneService` auto-starts via `ContextCompat.startForegroundService(...)`, and added **Connect / Disconnect** buttons alongside **Unpair** and **Reset Identity**.
-  3. Rebuilt `app-debug.apk` cleanly (`9.2 MB`, 19s incremental build).
-- **Note for user if Play Protect still warns:**
-  - Use **More details → Install anyway**, or temporarily toggle **Play Store → Profile → Play Protect → Settings → Scan apps with Play Protect OFF** during install (then turn back ON), OR install via USB using `adb install -r ...`.
+- **Play Protect-Friendly Manifest:**
+  - `SEND_SMS`, `READ_CALL_LOG`, `CALL_PHONE`, `ACCESS_FINE_LOCATION`, and `BIND_NOTIFICATION_LISTENER_SERVICE` are intentionally omitted from `android-app/app/src/main/AndroidManifest.xml` so sideloaded APKs install cleanly without Play Protect blocks.
+- **Implemented Features (Desktop + Android `v1.0.0`):**
+  - **Pairing & Security:** QR code pairing (`120s` TTL single-use token), mTLS (`ECDSA P-256` + SHA-256 cert pinning), `Auto-Connect on Open` toggle, `Biometric Approval` (Fingerprint / Device PIN via `androidx.biometric:biometric:1.1.0`) gating `Unpair`, `Reset Identity Certificate`, and `PC Sleep / Restart / Shutdown`, plus `Auto-Expire Inactive Devices` on Desktop.
+  - **Sync & Files:** Two-way Universal Clipboard (`PC ↔ Phone`), Android file picker upload & Desktop file transfer, Battery status, Ring My Phone (`USAGE_ALARM` 100% volume), and Sensitive App Blocklist with friendly Android app name lookup.
+  - **Gallery, Calls & Contacts:** Paginated Gallery (`100`/page) with infinite scroll, file-name search, full-res Lightbox with **Copy** (PNG clipboard) and **Download** (`Ask where to save` toggle + configurable default folder), plus instant Contacts search.
+  - **PC Remote Control:** Media (`Play/Pause`, `Next`, `Prev`, `Vol +/-`, `Mute`), Power (`Lock`, `Sleep`, `Restart`, `Shutdown`), and Touchpad Mouse + Left/Right click (`ydotool` on Wayland / `xdotool` on X11; Windows PowerShell/`.NET` support).
+  - **Desktop UX & CI/CD:** System Tray minimize-on-close (`tray-icon`), cross-platform builds (Linux `.deb`/`.AppImage`, Windows `.exe`/`.msi`, Android signed `assembleRelease`) automated via `.github/workflows/release.yml` on `prod` branch push (keeping latest 3 GitHub Releases).
 
 ---
 
 ## 7. Build & Run Status (All Verified)
 
-- **Desktop Frontend (`tsc && vite build`):** ✅ Passed (`dist/assets/index-QqNqvgq_.js`, `85.99 kB` gzip)
-- **Desktop Rust Backend (`cargo check`):** ✅ Passed (`2.10s`, **0 errors, 0 warnings**)
-- **Android APK (`gradle assembleDebug --no-daemon`):** ✅ Passed (`19s` incremental, **`9.2 MB`**)
+- **Desktop Frontend (`tsc && vite build`):** ✅ Passed (`0 errors`)
+- **Desktop Rust Backend (`cargo check`):** ✅ Passed (`0 errors, 0 warnings`)
+- **Android APK (`gradle assembleDebug --no-daemon`):** ✅ Passed (`31s`, **`13M`** at `app/build/outputs/apk/debug/app-debug.apk`)
 
 ### Quick Commands
 
@@ -196,23 +196,16 @@ cd /home/sakib/Downloads/project/my-phone/android-app
 "$HOME/.local/gradle-8.10.2/bin/gradle" assembleDebug --no-daemon
 ```
 
-**Install APK via USB / Wireless ADB (bypasses Play Protect block):**
+**Install APK via USB / Wireless ADB:**
 ```bash
 adb install -r /home/sakib/Downloads/project/my-phone/android-app/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ---
 
-## 8. Suggested Next Steps (When Continuing in Another IDE/Session)
+## 8. Release & Next Steps
 
-1. **End-to-end live test on real phone + PC on same Wi-Fi:**
-   - Start `desktop-app` (`npm run tauri dev`), open `My-Phone` on Android, scan QR code, verify `Connected` badge, battery level, Ring My Phone, clipboard sync, Gallery/Contacts requests.
-2. **Android-side Remote Control UI:**
-   - Add a second screen/tab in `MainActivity.kt` with buttons to trigger `pc.power` (`lock`, `sleep`, `shutdown`, `restart`), `pc.media` (`play_pause`, `next`, `prev`, `vol_up`, `vol_down`, `mute`), and a touch surface sending `pc.mouse` events.
-3. **Android file picker → Desktop upload:**
-   - Wire Android `ActivityResultContracts.OpenDocument` to `POST https://<host>:<port>/api/v1/files/upload` with `X-File-Name` header over the pinned `PairingClient` mTLS client.
-4. **Gallery image thumbnail streaming:**
-   - Add thumbnail byte transfer (e.g. Base64 chunk or local HTTP over mTLS) so `Gallery & Calls` shows actual image previews instead of metadata cards only.
-5. **Re-enable `PhoneNotificationListener`, `READ_CALL_LOG`, `CALL_PHONE`, `SEND_SMS`** when deploying via `adb install -r` (or a signed release keystore).
-6. **Optional System Tray + Autostart** on Linux (Ubuntu/Mint) and full `tauri build` for `.deb` / `.AppImage`.
-7. **v2 features:** Wayland/X11 live PC screen → phone streaming, Tailscale/WireGuard remote access, phone camera as Linux webcam.
+1. **Commit & Push to `main` and `prod` (via Smart Release Helper):**
+   - Run `./scripts/release.sh` to inspect changes since `prod`, suggest `patch` / `minor` / `major`, ask confirmation, sync the version across `package.json`, `tauri.conf.json`, `Cargo.toml`, and `build.gradle.kts`, and push to `main` + `prod` to trigger `.github/workflows/release.yml`.
+2. **Optional Ubuntu Wayland Touchpad Setup:**
+   - Users wanting Phone → PC mouse control on Ubuntu Wayland can run the 1-click `uinput` command shown inside Desktop **Settings** (with a one-click revert command also provided).

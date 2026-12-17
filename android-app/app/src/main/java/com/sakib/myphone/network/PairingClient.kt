@@ -96,6 +96,7 @@ class PairingClient(private val identityManager: IdentityManager) {
             .hostnameVerifier { _, _ -> true } // Verified strictly by SHA-256 certificate pinning
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
             .build()
     }
 

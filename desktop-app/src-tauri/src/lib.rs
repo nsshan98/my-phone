@@ -177,6 +177,132 @@ fn open_download_folder() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn save_gallery_image(
+    name: String,
+    data_url: String,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    use base64::Engine;
+    let b64 = data_url
+        .split_once(",")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&data_url);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("Invalid image data: {e}"))?;
+
+    let out_path = if let Some(custom) = target_path.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(custom);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        p
+    } else {
+        let safe_name = std::path::Path::new(&name)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("photo-{}.jpg", chrono::Utc::now().timestamp()));
+        let cfg = settings::load_settings().map_err(|e| e.to_string())?;
+        let dir = PathBuf::from(&cfg.download_folder);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        dir.join(&safe_name)
+    };
+
+    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+    Ok(out_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_download_folder() -> Result<Option<String>, String> {
+    let cfg = settings::load_settings().unwrap_or_default();
+    let _ = fs::create_dir_all(&cfg.download_folder);
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=Select Default Download Folder",
+                &format!("--filename={}/", cfg.download_folder),
+            ])
+            .output()
+            .map_err(|e| format!("Could not open folder picker (zenity): {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    Ok(None)
+}
+
+#[tauri::command]
+fn pick_save_file_path(default_name: String) -> Result<Option<String>, String> {
+    let cfg = settings::load_settings().unwrap_or_default();
+    let _ = fs::create_dir_all(&cfg.download_folder);
+    let safe_name = std::path::Path::new(&default_name)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "photo.jpg".to_string());
+    let initial = PathBuf::from(&cfg.download_folder)
+        .join(&safe_name)
+        .to_string_lossy()
+        .to_string();
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Save Photo As",
+                &format!("--filename={initial}"),
+            ])
+            .output()
+            .map_err(|e| format!("Could not open save dialog (zenity): {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+            safe_name.replace('\'', "''")
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    Ok(None)
+}
+
+#[tauri::command]
 fn get_pc_status() -> PcStatus {
     pc_control::get_pc_status()
 }
@@ -376,6 +502,9 @@ pub fn run() {
             send_ws_event,
             get_received_files,
             open_download_folder,
+            save_gallery_image,
+            pick_download_folder,
+            pick_save_file_path,
             get_pc_status,
             adb_pair,
             adb_connect,

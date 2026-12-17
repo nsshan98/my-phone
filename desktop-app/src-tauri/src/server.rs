@@ -515,7 +515,9 @@ where
                                         .and_then(|p| p.get("action"))
                                         .and_then(|v| v.as_str())
                                     {
-                                        let _ = crate::pc_control::handle_power_action(action);
+                                        if let Err(e) = crate::pc_control::handle_power_action(action) {
+                                            eprintln!("[my-phone pc.power] {e}");
+                                        }
                                     }
                                 }
                                 "pc.media" => {
@@ -524,7 +526,9 @@ where
                                         .and_then(|p| p.get("action"))
                                         .and_then(|v| v.as_str())
                                     {
-                                        let _ = crate::pc_control::handle_media_action(action);
+                                        if let Err(e) = crate::pc_control::handle_media_action(action) {
+                                            eprintln!("[my-phone pc.media] {e}");
+                                        }
                                     }
                                 }
                                 "pc.mouse" => {
@@ -533,7 +537,9 @@ where
                                         let dx = p.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                                         let dy = p.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                                         let button = p.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-                                        let _ = crate::pc_control::handle_mouse_action(kind, dx, dy, button);
+                                        if let Err(e) = crate::pc_control::handle_mouse_action(kind, dx, dy, button) {
+                                            eprintln!("[my-phone pc.mouse] {e}");
+                                        }
                                     }
                                 }
                                 "pc.status.request" => {

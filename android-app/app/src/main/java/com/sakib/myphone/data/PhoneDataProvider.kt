@@ -4,7 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
+import android.graphics.Bitmap 
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -19,8 +19,9 @@ import java.io.ByteArrayOutputStream
 
 class PhoneDataProvider(private val context: Context) {
 
-    fun listRecentMedia(limit: Int = 30): JSONArray {
+    fun listRecentMedia(limit: Int = 100, offset: Int = 0): Pair<JSONArray, Boolean> {
         val result = JSONArray()
+        var hasMore = false
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -39,25 +40,31 @@ class PhoneDataProvider(private val context: Context) {
                 val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
                 val dateIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
 
-                var count = 0
-                while (cursor.moveToNext() && count < limit) {
-                    val id = cursor.getLong(idIdx)
-                    val thumb = getThumbnailDataUrl(id)
-                    result.put(
-                        JSONObject().apply {
-                            put("id", id)
-                            put("name", cursor.getString(nameIdx) ?: "image")
-                            put("mimeType", cursor.getString(mimeIdx) ?: "image/*")
-                            put("sizeBytes", cursor.getLong(sizeIdx))
-                            put("dateAdded", cursor.getLong(dateIdx))
-                            if (thumb != null) put("thumb", thumb)
+                if (cursor.moveToPosition(offset)) {
+                    var count = 0
+                    do {
+                        if (count >= limit) {
+                            hasMore = true
+                            break
                         }
-                    )
-                    count++
+                        val id = cursor.getLong(idIdx)
+                        val thumb = getThumbnailDataUrl(id)
+                        result.put(
+                            JSONObject().apply {
+                                put("id", id)
+                                put("name", cursor.getString(nameIdx) ?: "image")
+                                put("mimeType", cursor.getString(mimeIdx) ?: "image/*")
+                                put("sizeBytes", cursor.getLong(sizeIdx))
+                                put("dateAdded", cursor.getLong(dateIdx))
+                                if (thumb != null) put("thumb", thumb)
+                            }
+                        )
+                        count++
+                    } while (cursor.moveToNext())
                 }
             }
         }
-        return result
+        return result to hasMore
     }
 
     fun getThumbnailDataUrl(id: Long): String? {

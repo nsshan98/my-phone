@@ -16,6 +16,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -39,10 +40,12 @@ class MyPhoneService : Service() {
     private var webSocket: WebSocket? = null
     private var ringPlayer: MediaPlayer? = null
     private var previousAlarmVolume: Int? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var isStopping = false
-    private var reconnectRunnable: Runnable? = null
+    @Volatile
+    private var reconnectPending = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -81,8 +84,29 @@ class MyPhoneService : Service() {
             return START_NOT_STICKY
         }
 
+        acquireWifiLock()
         connectWebSocket(identity, pc.host, pc.port, pc.certFingerprint)
         return START_STICKY
+    }
+
+    private fun acquireWifiLock() {
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "MyPhone:SyncLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
     }
 
     private fun connectWebSocket(
@@ -123,16 +147,16 @@ class MyPhoneService : Service() {
     }
 
     private fun scheduleReconnect() {
-        if (isStopping) return
-        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-        val r = Runnable {
-            if (isStopping) return@Runnable
+        if (isStopping || reconnectPending) return
+        reconnectPending = true
+        Thread {
+            runCatching { Thread.sleep(3000L) }
+            reconnectPending = false
+            if (isStopping) return@Thread
             val identity = IdentityManager(this)
-            val pc = identity.getTrustedPc() ?: return@Runnable
+            val pc = identity.getTrustedPc() ?: return@Thread
             connectWebSocket(identity, pc.host, pc.port, pc.certFingerprint)
-        }
-        reconnectRunnable = r
-        mainHandler.postDelayed(r, 5000L)
+        }.start()
     }
 
     private fun handleIncomingMessage(raw: String) {
@@ -162,9 +186,18 @@ class MyPhoneService : Service() {
                 stopSelf()
             }
             "gallery.request" -> {
+                val offset = payload.optInt("offset", 0).coerceAtLeast(0)
+                val limit = payload.optInt("limit", 100).coerceIn(1, 100)
                 Thread {
-                    val items = PhoneDataProvider(this).listRecentMedia(limit = 30)
-                    sendEvent("gallery.list", JSONObject().apply { put("items", items) })
+                    val (items, hasMore) = PhoneDataProvider(this).listRecentMedia(limit = limit, offset = offset)
+                    sendEvent(
+                        "gallery.list",
+                        JSONObject().apply {
+                            put("items", items)
+                            put("offset", offset)
+                            put("hasMore", hasMore)
+                        }
+                    )
                 }.start()
             }
             "gallery.full" -> {
@@ -332,9 +365,9 @@ class MyPhoneService : Service() {
 
     override fun onDestroy() {
         isStopping = true
-        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         _connectionState.value = "offline"
         stopRing()
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         runCatching { webSocket?.close(1000, "Disconnected by user") }
         webSocket = null
         instance = null
